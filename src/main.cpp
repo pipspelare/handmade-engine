@@ -6,6 +6,7 @@
 #include <X11/Xutil.h>
 #include <X11/Xos.h>
 #include <math.h>
+#include <alsa/asoundlib.h>
 
 #define internal static
 #define global_variable static
@@ -14,13 +15,19 @@
 global_variable bool is_running = True;
 global_variable bool is_fullscreen = False;
 global_variable int bytes_per_pixel = 4;
+global_variable const char *welcome_string = "WINDOW NAME";
 
-const char *welcome_string = "WINDOW NAME";
+#define PI 3.14159265358979323846
 
 typedef uint8_t uint8;
 typedef uint16_t uint16;
 typedef uint32_t uint32;
 typedef uint64_t uint64;
+
+typedef int8_t int8;
+typedef int16_t int16;
+typedef int32_t int32;
+typedef int64_t int64;
 
 typedef struct {
 	Display *display;
@@ -32,226 +39,331 @@ typedef struct {
 	uint8 screen = DefaultScreen(&display);
 	int width, height;
 	int depth;
-} app_state;
+
+} display_image;
 
 typedef struct {
-	float x;
-	float y;
-	float z;
-} vertices;
+	XImage *image;
+	uint8* pixels;
+	int width, height;
+
+} source_image;
 
 typedef struct {
-	int a;
-	int b;
-} edges_struct;
+	snd_pcm_t *pcm;
+	snd_pcm_hw_params_t *parameters;
+	snd_pcm_format_t format;
+	snd_pcm_access_t access;
+	uint32 rate = 48000;
+	int channels;
 
-edges_struct edges[12] = {
-	{0,1}, {1,2}, {2,3}, {3,0},
-	{4,5}, {5,6}, {6,7}, {7,4},
-	{0,4}, {1,5}, {2,6}, {3,7}
-};
+} alsa_stream;
 
-internal void put_pixel(app_state *app, int x, int y, int r, int g, int b) {
+internal bool create_source_image(source_image *source,
+				display_image *display,
+				int initial_width,
+				int initial_height) { // TODO:: add error handling in case image
+							   // cannot be created in initial call
 
-	if (x < 0 || y < 0 || x >= app->width || y >= app->height)
-	return;
+	if (display->height) {free(display->pixels);}
 
-	int idx = (y * app->image->bytes_per_line) + (x * bytes_per_pixel);
-	app->pixels[idx]     = b;
-	app->pixels[idx + 1] = g;
-	app->pixels[idx + 2] = r;
-	app->pixels[idx + 3] = 0;
-}
+	int pitch = initial_width * bytes_per_pixel;
+	int allocation_size = initial_height * initial_width * bytes_per_pixel; 
 
-internal void draw_line(app_state *app, int x0, int y0, int x1, int y1, int r, int g, int b) {
-
-	int dx = abs(x1 - x0);
-	int sx = (x0 < x1) ? 1 : -1;
-	int dy = -abs(y1 - y0);
-	int sy = (y0 < y1) ? 1 : -1;
-	int err = dx + dy;
-
-	for (;;) {
-		put_pixel(app, x0, y0, r, g, b);
-
-		if (x0 == x1 && y0 == y1)
-			break;
-
-		int e2 = 2 * err;
-
-		if (e2 >= dy) {
-			err += dy;
-			x0 += sx;
-		}
-
-		if (e2 <= dx) {
-			err += dx;
-			y0 += sy;
-		}
-	}
-}
-
-
-internal int create_image(app_state *app, int width, int height) { // TODO:: add error handling in case image
-								   // will not be a able to be created in initial call
-
-	int bytes_per_line_computed = width * bytes_per_pixel;
-	int allocation_size = height * bytes_per_line_computed; 
-
-	app->pixels = (uint8*)malloc(allocation_size);
-	app->width = width;
-	app->height = height;
+	source->pixels = (uint8*)malloc(allocation_size);
+	source->width = initial_width;
+	source->height = initial_height;
 	
-	app->image = XCreateImage(app->display, app->visual, app->depth, 
-	    		     ZPixmap, 0, (char*)app->pixels, 
-	   		     width, height, 32, bytes_per_line_computed);
-	return 1;
+	source->image = XCreateImage(display->display, display->visual, display->depth, 
+	    		     ZPixmap, 0, (char*)source->pixels, 
+	   		     initial_width, initial_height, 32, pitch);
+	if (source->image) {
+		return true;
+	}
+	return false;
 }
 
-internal void render(app_state *app, int XOffSet) {
+internal void render_source(source_image *source, int XOffSet, int YOffSet) {
 
-	if (!app->image) {return;}
+	if (!source->image) {return;}
 
-	for (int y = 0; y < app->height; ++y) {
-		for (int x = 0; x < app->width; ++x) {
-			int idx = (y * app->image->bytes_per_line) + (x * bytes_per_pixel);
+	for (int y = 0; y < source->height; ++y) {
+		for (int x = 0; x < source->width; ++x) {
+			int idx = y * source->image->bytes_per_line + x * bytes_per_pixel;
 
-			app->pixels[idx] = 0;
-			app->pixels[idx + 1] = 0;
-			app->pixels[idx + 2] = 0;
-			app->pixels[idx + 3] = 0;	
+			source->pixels[idx] = ((x*x^y*y^x) - x*x*y*y) - XOffSet*3;
+			source->pixels[idx + 1] = 0;  // (x- source->height)*2 + (y-source->height)*2 + XOffSet;
+			source->pixels[idx + 2] = 100; // XOffSet*5;
+			source->pixels[idx + 3] = 0;	
+
 	    }
 	}
+}
+
+void resize_render(source_image *source, display_image *display, int XOffset, int YOffSet) {
+	if (!source->image || !display->image) return;
+
+	render_source(source, XOffset, YOffSet);
 
 
-	vertices v[8] = {
-		{-1, -1, -1},
-		{ 1, -1, -1},
-		{ 1,  1, -1},
-		{-1,  1, -1},
-		{-1, -1,  1},
-		{ 1, -1,  1},
-		{ 1,  1,  1},
-		{-1,  1,  1}
-	};
+	for (int y = 0; y < display->height; ++y) {
+		int src_y = (y * source->height) / display->height;
+		uint8 *dst_row = display->pixels + y * display->image->bytes_per_line;
+		uint8 *src_row = source->pixels + src_y * source->image->bytes_per_line;
 
-	float cos_Offset = cos(XOffSet * 0.001);
-	float sin_Offset = sin(XOffSet * 0.001);
+		for (int x = 0; x < display->width; ++x) {
+			int src_x = (x * source->width) / display->width;
 
+			uint8 *src = src_row + src_x * bytes_per_pixel;
+			uint8 *dst = dst_row + x * bytes_per_pixel;
 
-	for (int i = 0; i < 8; ++i) {
-
-		int x = v[i].x;
-		int y = v[i].y;
-		int z = v[i].z;
-
-		float x1 = x * cos_Offset - z * sin_Offset;
-		float z1 = x * sin_Offset + z * cos_Offset;
-		float y2 = y * cos_Offset - z1 * sin_Offset;
-		float z2 = y * sin_Offset+ z1 * cos_Offset;
-
-		v[i].x = x1;
-		v[i].y = y2;
-		v[i].z = z2 + 4.0;
+			dst[0] = src[0];
+			dst[1] = src[1];
+			dst[2] = src[2];
+			dst[3] = src[3];
+		}
 	}
 
-	for (int i = 0; i < 12; i++) {
+	XPutImage(display->display, display->window, display->gc, display->image,
+	      0, 0, 0, 0, display->width, display->height);
+}
 
-		int a = edges[i].a;
-		int b = edges[i].b;
+void resize_destination(source_image *source, display_image *display, int new_width, int new_height) {
+	int new_pitch = new_width * bytes_per_pixel;
 
-		int x1 = ((v[a].x / v[a].z) * 470.0 + app->width * 0.5);
-		int y1 = ((-v[a].y / v[a].z) * 470.0 + app->height * 0.5);
-		int x2 = ((v[b].x / v[b].z) * 470.0 + app->width * 0.5);
-		int y2 = ((-v[b].y / v[b].z) * 470.0 + app->height * 0.5);
+	uint8 *new_pixels = (uint8*)malloc((size_t)new_pitch * new_height);
+	if (!new_pixels) return;
 
-		draw_line(app, x1, y1, x2, y2, 150, 200, 250);
+	for (int y = 0; y < new_height; ++y) {
+		int src_y = (y * source->height) / new_height;
+		uint8 *dst_row = new_pixels + y * new_pitch;
+		uint8 *src_row = source->pixels + src_y * source->image->bytes_per_line;
 
+		for (int x = 0; x < new_width; ++x) {
+		int src_x = (x * source->width) / new_width;
+		uint8 *src = src_row + src_x * bytes_per_pixel;
+		uint8 *dst = dst_row + x * bytes_per_pixel;
+
+			dst[0] = src[0];
+			dst[1] = src[1];
+			dst[2] = src[2];
+			dst[3] = src[3];
+		}
 	}
 
-	XPutImage(app->display, app->window, app->gc, app->image,
-		  0, 0, 0, 0, app->width, app->height);
+	if (display->image) {
+		display->image->data = NULL;
+		XDestroyImage(display->image);
+	}
+	free(display->pixels);
+
+	display->pixels = new_pixels;
+	display->width = new_width;
+	display->height = new_height;
+	display->image = XCreateImage(display->display, display->visual,
+					display->depth, ZPixmap,
+					0, (char *)display->pixels,
+					new_width, new_height, 32, new_pitch);
+}
+
+internal int init_sound(alsa_stream *sound) {
+
+	int rc;
+	int dir = 0;
+
+	sound->rate = 48000;
+	sound->channels = 2;
+	sound->format = SND_PCM_FORMAT_S16_LE;
+	sound->access = SND_PCM_ACCESS_RW_INTERLEAVED;
+
+	rc = snd_pcm_open(&sound->pcm, "default", SND_PCM_STREAM_PLAYBACK, 0);
+
+	if (rc < 0) {
+		fprintf(stderr, "Cannot open device: %s\n", snd_strerror(rc));
+		return rc;
+	}
+
+	snd_pcm_hw_params_alloca(&sound->parameters);
+
+	rc = snd_pcm_hw_params_any(sound->pcm, sound->parameters);
+	if (rc < 0) return rc;
+	rc = snd_pcm_hw_params_set_access(sound->pcm, sound->parameters, sound->access);
+	if (rc < 0) return rc;
+	rc = snd_pcm_hw_params_set_format(sound->pcm, sound->parameters, sound->format);
+	if (rc < 0) return rc;
+	rc = snd_pcm_hw_params_set_channels(sound->pcm, sound->parameters, sound->channels);
+	if (rc < 0) return rc;
+	rc = snd_pcm_hw_params_set_rate_near(sound->pcm, sound->parameters, &sound->rate, &dir);
+	if (rc < 0) return rc;
+	rc = snd_pcm_hw_params(sound->pcm, sound->parameters);
+	if (rc < 0) return rc;
+
+	rc = snd_pcm_prepare(sound->pcm);
+	if (rc < 0) return rc;
+
+	return 0;
+}
+
+internal int play_sine(alsa_stream *sound, double frequency, float phase_modifier, double seconds) {
+
+	const uint32 sample_rate = sound->rate;
+	const int channels = sound->channels;
+	const int frames_per_buffer = 1024;
+	const double amplitude = 32767.0 / 5;
+
+	short buffer[frames_per_buffer * 2];
+	double phase = 0.0;
+	double phase_step = (2.0 * PI * frequency) / (double)sample_rate;
+
+	uint32 total_frames = (uint32)(seconds * sample_rate);
+	uint32 frames_left = total_frames;
+
+	while (frames_left > 0) {
+		int frames_to_write = (frames_left > (uint32)frames_per_buffer)
+					? frames_per_buffer
+					: (int)frames_left;
+
+		for (int i = 0; i < frames_to_write; ++i) {
+		    short sample1 = (short)(sin(phase) * amplitude);
+		    short sample2 = (short)(sin(phase * phase_modifier) * amplitude);
+		    short mixed_sample = sample1 + sample2;
+
+
+		    for (int ch = 0; ch < channels; ++ch) {
+			buffer[i * channels + ch] = mixed_sample;
+		    }
+
+		    phase += phase_step;
+		    if (phase >= 2.0 * PI) {
+			phase -= 2.0 * PI;
+		    }
+		}
+
+		snd_pcm_sframes_t written = snd_pcm_writei(sound->pcm, buffer, frames_to_write);
+		if (written < 0) {
+			written = snd_pcm_recover(sound->pcm, (int)written, 0);
+			if (written < 0) {
+				fprintf(stderr, "audio write failed: %s\n", snd_strerror((int)written));
+				return (int)written;
+			}
+		continue;
+		}
+
+		frames_left -= (uint32)written;
+	}
+
+	return 0;
 }
 
 int main() {
 
-	app_state app = {};
-	app.display = XOpenDisplay(NULL);
+	source_image source_image = {};
+	display_image display_image = {};
+	display_image.display = XOpenDisplay(NULL);
 
-	if (!app.display) {
+	if (!display_image.display) {
 		fprintf(stderr, "\nCannot open display\n");
 		return 1;
 	}
 
-	app.screen = DefaultScreen(app.display);
-	app.visual = XDefaultVisual(app.display, app.screen);
-	app.depth = XDefaultDepth(app.display, app.screen);
+	display_image.screen = DefaultScreen(display_image.display);
+	display_image.visual = XDefaultVisual(display_image.display, display_image.screen);
+	display_image.depth = XDefaultDepth(display_image.display, display_image.screen);
 
-	int SCREEN_WIDTH = DisplayWidth(app.display, app.screen);
-	int SCREEN_HEIGHT = DisplayHeight(app.display, app.screen);
-	app.width = 800;
-	app.height = 500; 
+	int SCREEN_WIDTH = DisplayWidth(display_image.display, display_image.screen);
+	int SCREEN_HEIGHT = DisplayHeight(display_image.display, display_image.screen);
+	int initial_width = 800;
+	int initial_height= 500;
+	display_image.width = initial_width;
+	display_image.height = initial_height;
 	int XOffSet = 0; 
+	int YOffSet = 0;
 
-	app.window = XCreateSimpleWindow(app.display, 
-				   RootWindow(app.display, app.screen),
-				   0, 0, app.width, app.height, 1,
-				   BlackPixel(app.display, app.screen),
-				   BlackPixel(app.display, app.screen));
+	display_image.window = XCreateSimpleWindow(display_image.display, 
+				   RootWindow(display_image.display, display_image.screen),
+				   0, 0, initial_width, initial_height, 1,
+				   BlackPixel(display_image.display, display_image.screen),
+				   BlackPixel(display_image.display, display_image.screen));
 
-	XSelectInput(app.display, app.window, 
-		StructureNotifyMask | ExposureMask | KeyPressMask);
+	XSelectInput(display_image.display, display_image.window,
+			StructureNotifyMask |
+			ExposureMask |
+			KeyPressMask |
+			KeyReleaseMask |
+			ButtonPressMask |
+			PointerMotionMask);
 
 
-	XMapWindow(app.display, app.window);
-	app.gc = XCreateGC(app.display, app.window, 0, NULL); 	
-	XFlush(app.display);
+	XMapWindow(display_image.display, display_image.window);
+	display_image.gc = XCreateGC(display_image.display, display_image.window, 0, NULL); 	
+	XFlush(display_image.display);
 
-	XStoreName(app.display, app.window, welcome_string);
+	XStoreName(display_image.display, display_image.window, welcome_string);
 
 	XSizeHints* sizeHints = XAllocSizeHints();
 	sizeHints->flags = PMinSize;
 	sizeHints->min_width = 500;
 	sizeHints->min_height = 300;
-	XSetNormalHints(app.display, app.window, sizeHints);
+	XSetNormalHints(display_image.display, display_image.window, sizeHints);
 	XFree(sizeHints);
 
-	if (!create_image(&app, SCREEN_WIDTH, SCREEN_HEIGHT)) { // initial call with max screen resolution allocates a
-								// chunk big enough to eliminate mmap and munmap 
-								// syscalls on resize with only brk left
+	alsa_stream sound = {};
+	
+
+	if (!create_source_image(&source_image,
+						&display_image,
+						initial_width,
+						initial_height)) { // initial call with max screen resolution allocates a
+									// chunk big enough to eliminate mmap and munmap 
+									// syscalls on resize with only brk left
 		fprintf(stderr, "\nFailed to create initial image\n");
 		goto cleanup;
 	}
 
+	if (init_sound(&sound) == 0) {
+		play_sine(&sound, 164.81380, 1.12, 0.07);	
+		play_sine(&sound, 464.81380, 1.12, 0.07);	
+		play_sine(&sound, 864.81380, 1.12, 0.07);	
+		play_sine(&sound, 1000.8138, 1.12, 0.07);	
+		play_sine(&sound, 1400.8138, 1.12, 0.07);	
+	}
+
+
 	while (is_running) {
+		
+		render_source(&source_image, XOffSet, YOffSet);
+		resize_destination(&source_image, &display_image, display_image.width, display_image.height);
+		resize_render(&source_image, &display_image, XOffSet, YOffSet);
+		XFlush(display_image.display);
+		XOffSet++;
 
-		render(&app, XOffSet);
-		XFlush(app.display);
-		XOffSet += 1;
 
-		if (XPending(app.display)) {
+		if (XOffSet == 256) {
+			XOffSet -= 256;
+		}
+
+		if (XPending(display_image.display)) {
 			XEvent event;
-			XNextEvent(app.display, &event);
+			XNextEvent(display_image.display, &event);
 
-			/* TODO:: Write separate functions to reduce the size of a switch statement */
+			/* TODO:: Write separate functions to reduce the size of a switch statement if that's possible ;( */
 			switch (event.type) {
 
 				case (ConfigureNotify): {
 					int current_width = event.xconfigure.width;
 					int current_height = event.xconfigure.height;
 			    
-					if (current_width != app.width || current_height != app.height) {
-						free(app.pixels);
-						if (create_image(&app, current_width, current_height)) {
-							XSync(app.display, False);
-						}
+					if (current_width != display_image.width || current_height != display_image.height) {
+						resize_destination(&source_image, &display_image, current_width, current_height);
+						resize_render(&source_image, &display_image, XOffSet, YOffSet);
+						XSync(display_image.display, False);
 					}
 					    
 				} break;
 
 				case (Expose): {
-					render(&app, XOffSet);
-					XSync(app.display, False);
+					render_source(&source_image, XOffSet, YOffSet);
+					XSync(display_image.display, False);
 				} break;
 
 				case (KeyPress): {
@@ -259,33 +371,89 @@ int main() {
 					char keybuf[16];
 					XLookupString(&event.xkey, keybuf, sizeof(keybuf), &keysym, NULL);
 
-					if (keysym == XK_Escape) {
-						goto cleanup;
-						break;
+					switch (keysym) {
+
+						case (XK_Escape): {
+							goto cleanup;
+							break;
+
+						} break;
+
+						case (XK_F11): {
+							if (!is_fullscreen) {
+								XMoveResizeWindow(display_image.display, display_image.window, 0, 0, SCREEN_WIDTH, SCREEN_HEIGHT);
+								resize_destination(&source_image, &display_image, SCREEN_WIDTH, SCREEN_HEIGHT);
+								resize_render(&source_image, &display_image, XOffSet, YOffSet);
+								is_fullscreen = True;
+								XSync(display_image.display, False);
+							}
+						} break;
+
+						case (XK_w): {
+							XOffSet+= 10;
+							YOffSet++;
+							play_sine(&sound, 110.24930, 1.0, 0.04);
+
+
+						} break;
+
+						case (XK_W): {
+						} break;
+
+						case (XK_a): {
+						} break;
+
+						case (XK_A): {
+						} break;
+
+						case (XK_s): {
+						} break;
+
+						case (XK_S): {
+						} break;
+
+						case (XK_d): {
+						} break;
+
+						case (XK_D): {
+						} break;
 					}
-					if (keysym == XK_F11) {
-						if (!is_fullscreen) { // create separate function for this code block
-							  XMoveResizeWindow(app.display, app.window, 0, 0, SCREEN_WIDTH, SCREEN_HEIGHT);
-							  is_fullscreen = True;
-						}
 
-						/* This block doesn't work for some reason 						
-						else {
-							XMoveResizeWindow(app.display, app.window, 100, 100, 1200, 800);
-							is_fullscreen = False; 
-						}
-						*/
+				 case (KeyRelease): {
+					case (XK_w): {
+					} break;
 
-						XSync(app.display, False);
-					  }
+					case (XK_W): {
+					} break;
+
+					case (XK_a): {
+					} break;
+
+					case (XK_A): {
+					} break;
+
+					case (XK_s): {
+					} break;
+
+					case (XK_S): {
+					} break;
+
+					case (XK_d): {
+					} break;
+
+					case (XK_D): {
+					} break;
+				}
+
 
 				} break;
 
 				case (DestroyNotify): {
 					  goto cleanup;
 				} break;
+
 				case FocusIn: {
-					  XSetInputFocus(app.display, app.window, RevertToParent, CurrentTime);
+					  XSetInputFocus(display_image.display, display_image.window, RevertToParent, CurrentTime);
 				} break;
 
 				default: {
@@ -295,9 +463,10 @@ int main() {
 		}	 
 	}	 
 	cleanup:
-		XDestroyImage(app.image);
-		XFreeGC(app.display, app.gc);
-		XDestroyWindow(app.display, app.window);
-		XCloseDisplay(app.display);
+		XDestroyImage(source_image.image);
+		XDestroyImage(display_image.image);
+		XFreeGC(display_image.display, display_image.gc);
+		XDestroyWindow(display_image.display, display_image.window);
+		XCloseDisplay(display_image.display);
 		return 0;  
 }
