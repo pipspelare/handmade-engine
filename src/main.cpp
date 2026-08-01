@@ -87,13 +87,25 @@ internal void render_source(source_image *source, int XOffSet, int YOffSet) {
 
 	if (!source->image) {return;}
 
+
 	for (int y = 0; y < source->height; ++y) {
 		for (int x = 0; x < source->width; ++x) {
 			int idx = y * source->image->bytes_per_line + x * bytes_per_pixel;
 
-			source->pixels[idx] = ((x*x^y*y^x) - x*x*y*y) - XOffSet*3;
-			source->pixels[idx + 1] = 0;  // (x- source->height)*2 + (y-source->height)*2 + XOffSet;
-			source->pixels[idx + 2] = 100; // XOffSet*5;
+			uint8 blue = sqrt(sin(x)*source->height) - sqrt(sin(y)*source->height) + XOffSet;
+			if (blue > 150) blue = 0;
+
+			// uint8 green = (cos(x)*source->height) + (cos(y)*source->height) - sqrt(x*y) - XOffSet;
+			// if (green > 50) green = 0;
+			//
+			// uint8 red = (sqrt(y-x*sin(x)*XOffSet) + sin(cos(XOffSet*y)) + XOffSet*10) + sqrt(x*x - y*y);
+			// if (red < 250) red = x*x;
+			// if (red > 200) red = sqrt(sin(x)*source->height) - sqrt(sin(y)*source->height) + XOffSet*10;
+
+
+			source->pixels[idx] = blue; // ((x*x^y*y^x) - x*x*y*y) - XOffSet*3;
+			source->pixels[idx + 1] = 0;
+			source->pixels[idx + 2] = 0;
 			source->pixels[idx + 3] = 0;	
 
 	    }
@@ -128,7 +140,7 @@ void resize_render(source_image *source, display_image *display, int XOffset, in
 	      0, 0, 0, 0, display->width, display->height);
 }
 
-void resize_destination(source_image *source, display_image *display, int new_width, int new_height) {
+void resize_destination_image(source_image *source, display_image *display, int new_width, int new_height) {
 	int new_pitch = new_width * bytes_per_pixel;
 
 	uint8 *new_pixels = (uint8*)malloc((size_t)new_pitch * new_height);
@@ -207,8 +219,7 @@ internal int init_sound(alsa_stream *sound) {
 internal int play_sine(alsa_stream *sound, double frequency, float phase_modifier, double seconds) {
 
 	const uint32 sample_rate = sound->rate;
-	const int channels = sound->channels;
-	const int frames_per_buffer = 1024;
+	const int frames_per_buffer = 1048;
 	const double amplitude = 32767.0 / 5;
 
 	short buffer[frames_per_buffer * 2];
@@ -224,19 +235,19 @@ internal int play_sine(alsa_stream *sound, double frequency, float phase_modifie
 					: (int)frames_left;
 
 		for (int i = 0; i < frames_to_write; ++i) {
-		    short sample1 = (short)(sin(phase) * amplitude);
-		    short sample2 = (short)(sin(phase * phase_modifier) * amplitude);
-		    short mixed_sample = sample1 + sample2;
+			short sample1 = (short)(sin(phase) * amplitude);
+			short sample2 = (short)(sin(phase * phase_modifier) * amplitude);
+			short sample = sample1 + sample2;
+			
+			for (int ch = 0; ch < sound->channels; ++ch) {
+				buffer[i * sound->channels + ch] = sample;
+			}
 
+			phase += phase_step;
 
-		    for (int ch = 0; ch < channels; ++ch) {
-			buffer[i * channels + ch] = mixed_sample;
-		    }
-
-		    phase += phase_step;
-		    if (phase >= 2.0 * PI) {
-			phase -= 2.0 * PI;
-		    }
+			if (phase >= 2.0 * PI) {
+				phase -= 2.0 * PI;
+			}
 		}
 
 		snd_pcm_sframes_t written = snd_pcm_writei(sound->pcm, buffer, frames_to_write);
@@ -311,11 +322,11 @@ int main() {
 	
 
 	if (!create_source_image(&source_image,
-						&display_image,
-						initial_width,
-						initial_height)) { // initial call with max screen resolution allocates a
-									// chunk big enough to eliminate mmap and munmap 
-									// syscalls on resize with only brk left
+				&display_image,
+				initial_width,
+				initial_height)) { // initial call with max screen resolution allocates a
+						   // chunk big enough to eliminate mmap and munmap 
+						   // syscalls on resize with only brk left
 		fprintf(stderr, "\nFailed to create initial image\n");
 		goto cleanup;
 	}
@@ -326,13 +337,24 @@ int main() {
 		play_sine(&sound, 864.81380, 1.12, 0.07);	
 		play_sine(&sound, 1000.8138, 1.12, 0.07);	
 		play_sine(&sound, 1400.8138, 1.12, 0.07);	
+
+		play_sine(&sound, 0.0, 0.0, 0.5);	
+
+		play_sine(&sound, 261.6256, 2.412, 0.3);	
+		play_sine(&sound, 293.6648, 2.412, 0.22);	
+		play_sine(&sound, 329.6276, 2.412, 0.202);	
+		play_sine(&sound, 349.2282, 2.412, 0.204);	
+		play_sine(&sound, 391.9954, 2.412, 0.211);	
+		play_sine(&sound, 440.0000, 2.412, 0.221);	
+		play_sine(&sound, 493.8833, 2.412, 0.242);	
+		play_sine(&sound, 523.2511, 2.412, 0.3);	
 	}
 
 
 	while (is_running) {
 		
 		render_source(&source_image, XOffSet, YOffSet);
-		resize_destination(&source_image, &display_image, display_image.width, display_image.height);
+		resize_destination_image(&source_image, &display_image, display_image.width, display_image.height);
 		resize_render(&source_image, &display_image, XOffSet, YOffSet);
 		XFlush(display_image.display);
 		XOffSet++;
@@ -354,7 +376,7 @@ int main() {
 					int current_height = event.xconfigure.height;
 			    
 					if (current_width != display_image.width || current_height != display_image.height) {
-						resize_destination(&source_image, &display_image, current_width, current_height);
+						resize_destination_image(&source_image, &display_image, current_width, current_height);
 						resize_render(&source_image, &display_image, XOffSet, YOffSet);
 						XSync(display_image.display, False);
 					}
@@ -382,7 +404,7 @@ int main() {
 						case (XK_F11): {
 							if (!is_fullscreen) {
 								XMoveResizeWindow(display_image.display, display_image.window, 0, 0, SCREEN_WIDTH, SCREEN_HEIGHT);
-								resize_destination(&source_image, &display_image, SCREEN_WIDTH, SCREEN_HEIGHT);
+								resize_destination_image(&source_image, &display_image, SCREEN_WIDTH, SCREEN_HEIGHT);
 								resize_render(&source_image, &display_image, XOffSet, YOffSet);
 								is_fullscreen = True;
 								XSync(display_image.display, False);
@@ -392,7 +414,7 @@ int main() {
 						case (XK_w): {
 							XOffSet+= 10;
 							YOffSet++;
-							play_sine(&sound, 110.24930, 1.0, 0.04);
+							play_sine(&sound, 120.24930, 1.6, 0.04);
 
 
 						} break;
