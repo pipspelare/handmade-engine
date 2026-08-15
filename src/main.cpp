@@ -2,22 +2,31 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <errno.h>
+#include <time.h>
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/Xos.h>
 #include <math.h>
 #include <alsa/asoundlib.h>
+#include <x86intrin.h> // __rdtsc() for cycles
+
 
 #define internal static
 #define global_variable static
 #define local_persist static
+#define bytes_per_pixel 4
+#define PI 3.14159265358979323846
+
+// counters
+#define DEBUG
+#if defined(DEBUG)
+#include "performance_counter.h"
+#endif
 
 global_variable bool is_running = True;
 global_variable bool is_fullscreen = False;
-global_variable int bytes_per_pixel = 4;
 global_variable const char *welcome_string = "WINDOW NAME";
-
-#define PI 3.14159265358979323846
 
 typedef uint8_t uint8;
 typedef uint16_t uint16;
@@ -56,6 +65,7 @@ typedef struct {
 	snd_pcm_access_t access;
 	uint32 rate = 48000;
 	int channels;
+	float last_phase;
 
 } alsa_stream;
 
@@ -92,8 +102,8 @@ internal void render_source(source_image *source, int XOffSet, int YOffSet) {
 		for (int x = 0; x < source->width; ++x) {
 			int idx = y * source->image->bytes_per_line + x * bytes_per_pixel;
 
-			uint8 blue = sqrt(sin(x)*source->height) - sqrt(sin(y)*source->height) + XOffSet;
-			if (blue > 150) blue = 0;
+			// uint8 blue = sqrt(sin(x)*source->height) - sqrt(sin(y)*source->height) + XOffSet;
+			// if (blue > 100) blue = 0;
 
 			// uint8 green = (cos(x)*source->height) + (cos(y)*source->height) - sqrt(x*y) - XOffSet;
 			// if (green > 50) green = 0;
@@ -103,12 +113,12 @@ internal void render_source(source_image *source, int XOffSet, int YOffSet) {
 			// if (red > 200) red = sqrt(sin(x)*source->height) - sqrt(sin(y)*source->height) + XOffSet*10;
 
 
-			source->pixels[idx] = blue; // ((x*x^y*y^x) - x*x*y*y) - XOffSet*3;
+			source->pixels[idx] = x + XOffSet; // blue; // ((x*x^y*y^x) - x*x*y*y) - XOffSet*3;
 			source->pixels[idx + 1] = 0;
 			source->pixels[idx + 2] = 0;
 			source->pixels[idx + 3] = 0;	
 
-	    }
+		}
 	}
 }
 
@@ -183,7 +193,7 @@ internal int init_sound(alsa_stream *sound) {
 	int rc;
 	int dir = 0;
 
-	sound->rate = 48000;
+	sound->rate = 96000;
 	sound->channels = 2;
 	sound->format = SND_PCM_FORMAT_S16_LE;
 	sound->access = SND_PCM_ACCESS_RW_INTERLEAVED;
@@ -216,28 +226,27 @@ internal int init_sound(alsa_stream *sound) {
 	return 0;
 }
 
-internal int play_sine(alsa_stream *sound, double frequency, float phase_modifier, double seconds) {
+// ALSA pleasantly clicks in the ears even with pulseaudio installed
+// probably should constantly fill the sound buffer with zeros 
+internal int32 play_sine_wave(alsa_stream *sound, float frequency, float seconds) {
 
 	const uint32 sample_rate = sound->rate;
-	const int frames_per_buffer = 1048;
-	const double amplitude = 32767.0 / 5;
+	const int32 frames_per_buffer = 1024;
+	const double amplitude = 16000.0 / 5.0;
+	int16 buffer[frames_per_buffer * sound->channels];
+	float phase = sound->last_phase;
+	float phase_step = (float)((2.0 * PI * frequency) / (int32)sample_rate);
 
-	short buffer[frames_per_buffer * 2];
-	double phase = 0.0;
-	double phase_step = (2.0 * PI * frequency) / (double)sample_rate;
+	// printf("%f\n", sin(phase));
 
 	uint32 total_frames = (uint32)(seconds * sample_rate);
 	uint32 frames_left = total_frames;
 
 	while (frames_left > 0) {
-		int frames_to_write = (frames_left > (uint32)frames_per_buffer)
-					? frames_per_buffer
-					: (int)frames_left;
+		int32 frames_to_write = (frames_left > (uint32)frames_per_buffer) ? frames_per_buffer : (int)frames_left;
 
 		for (int i = 0; i < frames_to_write; ++i) {
-			short sample1 = (short)(sin(phase) * amplitude);
-			short sample2 = (short)(sin(phase * phase_modifier) * amplitude);
-			short sample = sample1 + sample2;
+			int16 sample = (int16)(sin(phase) * amplitude);
 			
 			for (int ch = 0; ch < sound->channels; ++ch) {
 				buffer[i * sound->channels + ch] = sample;
@@ -252,24 +261,49 @@ internal int play_sine(alsa_stream *sound, double frequency, float phase_modifie
 
 		snd_pcm_sframes_t written = snd_pcm_writei(sound->pcm, buffer, frames_to_write);
 		if (written < 0) {
-			written = snd_pcm_recover(sound->pcm, (int)written, 0);
+			written = snd_pcm_recover(sound->pcm, (int32)written, 0);
 			if (written < 0) {
-				fprintf(stderr, "audio write failed: %s\n", snd_strerror((int)written));
-				return (int)written;
+				fprintf(stderr, "audio write failed: %s\n", snd_strerror((int32)written));
+				return (int32)written;
 			}
-		continue;
+			continue;
 		}
 
 		frames_left -= (uint32)written;
 	}
 
+	sound->last_phase = phase;
 	return 0;
+}
+
+void startup_sound(alsa_stream sound) {
+
+	play_sine_wave(&sound, 164.81380, 0.07);
+	play_sine_wave(&sound, 464.81380, 0.07);
+	play_sine_wave(&sound, 864.81380, 0.07);
+	play_sine_wave(&sound, 1000.8138, 0.07);
+	play_sine_wave(&sound, 1400.8138, 0.07);
+	play_sine_wave(&sound, 0.0, 0.1);
+
+	//play_sine_wave(&sound, 0.0, 0.6);
+	//
+	//play_sine_wave(&sound, 261.6256, 0.3);
+	//play_sine_wave(&sound, 293.6648, 0.22);
+	//play_sine_wave(&sound, 329.6276, 0.202);
+	//play_sine_wave(&sound, 349.2282, 0.204);
+	//play_sine_wave(&sound, 391.9954, 0.211);
+	//play_sine_wave(&sound, 440.0000, 0.221);
+	//play_sine_wave(&sound, 493.8833, 0.242);
+	//play_sine_wave(&sound, 523.2511, 0.3);
+	
 }
 
 int main() {
 
+	
 	source_image source_image = {};
 	display_image display_image = {};
+	alsa_stream sound = {};
 	display_image.display = XOpenDisplay(NULL);
 
 	if (!display_image.display) {
@@ -296,7 +330,8 @@ int main() {
 				   BlackPixel(display_image.display, display_image.screen),
 				   BlackPixel(display_image.display, display_image.screen));
 
-	XSelectInput(display_image.display, display_image.window,
+	XSelectInput(display_image.display,
+			display_image.window,
 			StructureNotifyMask |
 			ExposureMask |
 			KeyPressMask |
@@ -318,7 +353,6 @@ int main() {
 	XSetNormalHints(display_image.display, display_image.window, sizeHints);
 	XFree(sizeHints);
 
-	alsa_stream sound = {};
 	
 
 	if (!create_source_image(&source_image,
@@ -328,27 +362,19 @@ int main() {
 						   // chunk big enough to eliminate mmap and munmap 
 						   // syscalls on resize with only brk left
 		fprintf(stderr, "\nFailed to create initial image\n");
-		goto cleanup;
+		// goto cleanup;
 	}
 
 	if (init_sound(&sound) == 0) {
-		play_sine(&sound, 164.81380, 1.12, 0.07);	
-		play_sine(&sound, 464.81380, 1.12, 0.07);	
-		play_sine(&sound, 864.81380, 1.12, 0.07);	
-		play_sine(&sound, 1000.8138, 1.12, 0.07);	
-		play_sine(&sound, 1400.8138, 1.12, 0.07);	
-
-		play_sine(&sound, 0.0, 0.0, 0.5);	
-
-		play_sine(&sound, 261.6256, 2.412, 0.3);	
-		play_sine(&sound, 293.6648, 2.412, 0.22);	
-		play_sine(&sound, 329.6276, 2.412, 0.202);	
-		play_sine(&sound, 349.2282, 2.412, 0.204);	
-		play_sine(&sound, 391.9954, 2.412, 0.211);	
-		play_sine(&sound, 440.0000, 2.412, 0.221);	
-		play_sine(&sound, 493.8833, 2.412, 0.242);	
-		play_sine(&sound, 523.2511, 2.412, 0.3);	
+		startup_sound(sound);
 	}
+
+	#if defined(DEBUG)
+		uint64 last_counter;
+		performance_counter(&last_counter);
+		int64 last_cycle_count = __rdtsc();
+	
+	#endif
 
 
 	while (is_running) {
@@ -359,7 +385,6 @@ int main() {
 		XFlush(display_image.display);
 		XOffSet++;
 
-
 		if (XOffSet == 256) {
 			XOffSet -= 256;
 		}
@@ -367,6 +392,9 @@ int main() {
 		if (XPending(display_image.display)) {
 			XEvent event;
 			XNextEvent(display_image.display, &event);
+
+			
+
 
 			/* TODO:: Write separate functions to reduce the size of a switch statement if that's possible ;( */
 			switch (event.type) {
@@ -414,9 +442,7 @@ int main() {
 						case (XK_w): {
 							XOffSet+= 10;
 							YOffSet++;
-							play_sine(&sound, 120.24930, 1.6, 0.04);
-
-
+							play_sine_wave(&sound, 220.24930, 0.05);
 						} break;
 
 						case (XK_W): {
@@ -482,8 +508,31 @@ int main() {
 
 				} break;
 			}	 
+			
 		}	 
+
+		#if defined(DEBUG)
+
+			uint64 end_counter;
+			performance_counter(&end_counter);
+			int64 end_cycle_count = __rdtsc();
+
+			int64 counter_elapsed = end_counter - last_counter;
+			int64 cycles_elapsed = last_cycle_count - end_cycle_count;
+
+			int32 MS_per_frame = (1000*counter_elapsed) / COUNTER_FREQUENCY;
+			int32 FPS = COUNTER_FREQUENCY / counter_elapsed; 
+			uint32 MCPF = (int32)(cycles_elapsed / (1000 * 1000)) * -1;
+
+
+			printf("MS/frame: %d   FPS: %d   Mcycles/sec: %d\n", MS_per_frame, FPS, MCPF);
+			last_counter = end_counter;
+			last_cycle_count = end_cycle_count;
+		#endif
+
+
 	}	 
+
 	cleanup:
 		XDestroyImage(source_image.image);
 		XDestroyImage(display_image.image);
