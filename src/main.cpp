@@ -97,13 +97,12 @@ internal void render_source(source_image *source, int XOffSet, int YOffSet) {
 
 	if (!source->image) {return;}
 
-
 	for (int y = 0; y < source->height; ++y) {
 		for (int x = 0; x < source->width; ++x) {
 			int idx = y * source->image->bytes_per_line + x * bytes_per_pixel;
 
-			// uint8 blue = sqrt(sin(x)*source->height) - sqrt(sin(y)*source->height) + XOffSet;
-			// if (blue > 100) blue = 0;
+			uint8 blue = sqrt(sin(x)*source->height) - sqrt(sin(y)*source->height) + XOffSet;
+			if (blue > 100) blue = 0;
 
 			// uint8 green = (cos(x)*source->height) + (cos(y)*source->height) - sqrt(x*y) - XOffSet;
 			// if (green > 50) green = 0;
@@ -122,11 +121,10 @@ internal void render_source(source_image *source, int XOffSet, int YOffSet) {
 	}
 }
 
-void resize_render(source_image *source, display_image *display, int XOffset, int YOffSet) {
+internal void main_loop_render(source_image *source, display_image *display, int XOffset, int YOffSet) {
+
 	if (!source->image || !display->image) return;
-
 	render_source(source, XOffset, YOffSet);
-
 
 	for (int y = 0; y < display->height; ++y) {
 		int src_y = (y * source->height) / display->height;
@@ -146,13 +144,17 @@ void resize_render(source_image *source, display_image *display, int XOffset, in
 		}
 	}
 
-	XPutImage(display->display, display->window, display->gc, display->image,
-	      0, 0, 0, 0, display->width, display->height);
+	XPutImage(display->display, display->window,
+		display->gc, display->image,
+		0, 0, 0, 0, display->width,
+		display->height);
 }
 
-void resize_destination_image(source_image *source, display_image *display, int new_width, int new_height) {
+internal void resize_destination_image(source_image *source, display_image *display, int new_width, int new_height) {
+
 	int new_pitch = new_width * bytes_per_pixel;
 
+	// allocate slightly more then needed - to much syscalls on resize ->
 	uint8 *new_pixels = (uint8*)malloc((size_t)new_pitch * new_height);
 	if (!new_pixels) return;
 
@@ -284,23 +286,10 @@ void startup_sound(alsa_stream sound) {
 	play_sine_wave(&sound, 1000.8138, 0.07);
 	play_sine_wave(&sound, 1400.8138, 0.07);
 	play_sine_wave(&sound, 0.0, 0.1);
-
-	//play_sine_wave(&sound, 0.0, 0.6);
-	//
-	//play_sine_wave(&sound, 261.6256, 0.3);
-	//play_sine_wave(&sound, 293.6648, 0.22);
-	//play_sine_wave(&sound, 329.6276, 0.202);
-	//play_sine_wave(&sound, 349.2282, 0.204);
-	//play_sine_wave(&sound, 391.9954, 0.211);
-	//play_sine_wave(&sound, 440.0000, 0.221);
-	//play_sine_wave(&sound, 493.8833, 0.242);
-	//play_sine_wave(&sound, 523.2511, 0.3);
-	
 }
 
 int main() {
 
-	
 	source_image source_image = {};
 	display_image display_image = {};
 	alsa_stream sound = {};
@@ -353,14 +342,11 @@ int main() {
 	XSetNormalHints(display_image.display, display_image.window, sizeHints);
 	XFree(sizeHints);
 
-	
-
-	if (!create_source_image(&source_image,
-				&display_image,
-				initial_width,
-				initial_height)) { // initial call with max screen resolution allocates a
-						   // chunk big enough to eliminate mmap and munmap 
-						   // syscalls on resize with only brk left
+	if (!create_source_image(&source_image, &display_image,
+				initial_width, initial_height)) { // initial call with max screen resolution (SCREEN_WIDTH, SCREEN_HEIGHT)
+								// allocates a chunk big enough to eliminate mmap and munmap 
+								// syscalls on resize with only brk left
+								// but lacks performance
 		fprintf(stderr, "\nFailed to create initial image\n");
 		// goto cleanup;
 	}
@@ -370,18 +356,17 @@ int main() {
 	}
 
 	#if defined(DEBUG)
+
 		uint64 last_counter;
 		performance_counter(&last_counter);
 		int64 last_cycle_count = __rdtsc();
-	
 	#endif
 
+	resize_destination_image(&source_image, &display_image, display_image.width, display_image.height);
 
 	while (is_running) {
 		
-		render_source(&source_image, XOffSet, YOffSet);
-		resize_destination_image(&source_image, &display_image, display_image.width, display_image.height);
-		resize_render(&source_image, &display_image, XOffSet, YOffSet);
+		main_loop_render(&source_image, &display_image, XOffSet, YOffSet);
 		XFlush(display_image.display);
 		XOffSet++;
 
@@ -393,9 +378,6 @@ int main() {
 			XEvent event;
 			XNextEvent(display_image.display, &event);
 
-			
-
-
 			/* TODO:: Write separate functions to reduce the size of a switch statement if that's possible ;( */
 			switch (event.type) {
 
@@ -405,17 +387,15 @@ int main() {
 			    
 					if (current_width != display_image.width || current_height != display_image.height) {
 						resize_destination_image(&source_image, &display_image, current_width, current_height);
-						resize_render(&source_image, &display_image, XOffSet, YOffSet);
 						XSync(display_image.display, False);
 					}
 					    
 				} break;
 
 				case (Expose): {
-					render_source(&source_image, XOffSet, YOffSet);
-					XSync(display_image.display, False);
 				} break;
 
+				// need a workaround for X11 events message queue
 				case (KeyPress): {
 					KeySym keysym;
 					char keybuf[16];
@@ -433,7 +413,6 @@ int main() {
 							if (!is_fullscreen) {
 								XMoveResizeWindow(display_image.display, display_image.window, 0, 0, SCREEN_WIDTH, SCREEN_HEIGHT);
 								resize_destination_image(&source_image, &display_image, SCREEN_WIDTH, SCREEN_HEIGHT);
-								resize_render(&source_image, &display_image, XOffSet, YOffSet);
 								is_fullscreen = True;
 								XSync(display_image.display, False);
 							}
@@ -442,7 +421,40 @@ int main() {
 						case (XK_w): {
 							XOffSet+= 10;
 							YOffSet++;
-							play_sine_wave(&sound, 220.24930, 0.05);
+							// printf("press\n");
+							play_sine_wave(&sound, 220.24930, 0.09);
+						} break;
+
+						case (XK_1): {
+							play_sine_wave(&sound, 261.6256, 0.09);
+						} break;
+
+						case (XK_2): {
+							play_sine_wave(&sound, 293.6648, 0.09);
+						} break;
+
+						case (XK_3): {
+							play_sine_wave(&sound, 329.6276, 0.09);
+						} break;
+
+						case (XK_4): {
+							play_sine_wave(&sound, 349.2282, 0.09);
+						} break;
+
+						case (XK_5): {
+							play_sine_wave(&sound, 391.9954, 0.09);
+						} break;
+
+						case (XK_6): {
+							play_sine_wave(&sound, 440.0000, 0.09);
+						} break;
+
+						case (XK_7): {
+							play_sine_wave(&sound, 493.8833, 0.09);
+						} break;
+
+						case (XK_8): {
+							play_sine_wave(&sound, 523.2511, 0.09);
 						} break;
 
 						case (XK_W): {
@@ -468,7 +480,11 @@ int main() {
 					}
 
 				 case (KeyRelease): {
+					
+					
+
 					case (XK_w): {
+						// printf("release\n");
 					} break;
 
 					case (XK_W): {
@@ -497,11 +513,11 @@ int main() {
 				} break;
 
 				case (DestroyNotify): {
-					  goto cleanup;
+					goto cleanup;
 				} break;
 
 				case FocusIn: {
-					  XSetInputFocus(display_image.display, display_image.window, RevertToParent, CurrentTime);
+					XSetInputFocus(display_image.display, display_image.window, RevertToParent, CurrentTime);
 				} break;
 
 				default: {

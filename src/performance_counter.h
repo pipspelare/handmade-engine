@@ -5,13 +5,9 @@
 #include <stdio.h>
 #include <string.h>
 
-#define internal static
-#define uint64 uint64_t
-#define uint32 uint32_t
-#define uint8 uint8_t
 #define COUNTER_FREQUENCY 1000000000ULL
 
-internal uint64 performance_counter(uint64 *clock) {
+uint64_t performance_counter(uint64_t *clock) {
 
         struct timespec ts;
 
@@ -21,6 +17,6 @@ internal uint64 performance_counter(uint64 *clock) {
                 return *clock;
         }
 
-        *clock = (uint64)ts.tv_sec * COUNTER_FREQUENCY + (uint64)ts.tv_nsec;
+        *clock = (uint64_t)ts.tv_sec * COUNTER_FREQUENCY + (uint64_t)ts.tv_nsec;
 	return *clock;
 }
