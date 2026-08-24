@@ -11,7 +11,6 @@
 #include <alsa/asoundlib.h>
 #include <x86intrin.h> // __rdtsc() for cycles
 
-
 #define internal static
 #define global_variable static
 #define local_persist static
@@ -70,12 +69,12 @@ typedef struct {
 } alsa_stream;
 
 internal bool create_source_image(source_image *source,
-				display_image *display,
-				int initial_width,
-				int initial_height) { // TODO:: add error handling in case image
+				  display_image *display,
+				  int initial_width,
+				  int initial_height) { // TODO:: add error handling in case image
 							   // cannot be created in initial call
 
-	if (display->height) {free(display->pixels);}
+	// if (display->height) {free(display->pixels);}
 
 	int pitch = initial_width * bytes_per_pixel;
 	int allocation_size = initial_height * initial_width * bytes_per_pixel; 
@@ -85,8 +84,8 @@ internal bool create_source_image(source_image *source,
 	source->height = initial_height;
 	
 	source->image = XCreateImage(display->display, display->visual, display->depth, 
-	    		     ZPixmap, 0, (char*)source->pixels, 
-	   		     initial_width, initial_height, 32, pitch);
+				     ZPixmap, 0, (char*)source->pixels, 
+				     initial_width, initial_height, 32, pitch);
 	if (source->image) {
 		return true;
 	}
@@ -101,20 +100,21 @@ internal void render_source(source_image *source, int XOffSet, int YOffSet) {
 		for (int x = 0; x < source->width; ++x) {
 			int idx = y * source->image->bytes_per_line + x * bytes_per_pixel;
 
-			uint8 blue = sqrt(sin(x)*source->height) - sqrt(sin(y)*source->height) + XOffSet;
-			if (blue > 100) blue = 0;
+			// uint8 blue = sqrt(sin(x)*source->height) - sqrt(sin(y)*source->height) + XOffSet;
+			// if (blue > 100) blue = 0;
 
 			// uint8 green = (cos(x)*source->height) + (cos(y)*source->height) - sqrt(x*y) - XOffSet;
-			// if (green > 50) green = 0;
-			//
+			// if (green > 150) green = 0;
+
 			// uint8 red = (sqrt(y-x*sin(x)*XOffSet) + sin(cos(XOffSet*y)) + XOffSet*10) + sqrt(x*x - y*y);
 			// if (red < 250) red = x*x;
 			// if (red > 200) red = sqrt(sin(x)*source->height) - sqrt(sin(y)*source->height) + XOffSet*10;
+			
+			uint8 woosh = log(cbrt(x*y)-cbrt(x^y)) / sin(x^y)+(int)cos(XOffSet) + 2*XOffSet;
 
-
-			source->pixels[idx] = x + XOffSet; // blue; // ((x*x^y*y^x) - x*x*y*y) - XOffSet*3;
-			source->pixels[idx + 1] = 0;
-			source->pixels[idx + 2] = 0;
+			source->pixels[idx]     = 0; // blue; // ((x*x^y*y^x) - x*x*y*y) - XOffSet*3;
+			source->pixels[idx + 1] = 0; // blue;
+			source->pixels[idx + 2] = woosh;
 			source->pixels[idx + 3] = 0;	
 
 		}
@@ -133,7 +133,6 @@ internal void main_loop_render(source_image *source, display_image *display, int
 
 		for (int x = 0; x < display->width; ++x) {
 			int src_x = (x * source->width) / display->width;
-
 			uint8 *src = src_row + src_x * bytes_per_pixel;
 			uint8 *dst = dst_row + x * bytes_per_pixel;
 
@@ -145,35 +144,18 @@ internal void main_loop_render(source_image *source, display_image *display, int
 	}
 
 	XPutImage(display->display, display->window,
-		display->gc, display->image,
-		0, 0, 0, 0, display->width,
-		display->height);
+		  display->gc, display->image,
+		  0, 0, 0, 0, display->width,
+		  display->height);
 }
 
-internal void resize_destination_image(source_image *source, display_image *display, int new_width, int new_height) {
+internal void scale_destination_image(display_image *display, int new_width, int new_height) {
 
 	int new_pitch = new_width * bytes_per_pixel;
 
 	// allocate slightly more then needed - to much syscalls on resize ->
 	uint8 *new_pixels = (uint8*)malloc((size_t)new_pitch * new_height);
-	if (!new_pixels) return;
-
-	for (int y = 0; y < new_height; ++y) {
-		int src_y = (y * source->height) / new_height;
-		uint8 *dst_row = new_pixels + y * new_pitch;
-		uint8 *src_row = source->pixels + src_y * source->image->bytes_per_line;
-
-		for (int x = 0; x < new_width; ++x) {
-		int src_x = (x * source->width) / new_width;
-		uint8 *src = src_row + src_x * bytes_per_pixel;
-		uint8 *dst = dst_row + x * bytes_per_pixel;
-
-			dst[0] = src[0];
-			dst[1] = src[1];
-			dst[2] = src[2];
-			dst[3] = src[3];
-		}
-	}
+	if (!new_pixels) {return;}
 
 	if (display->image) {
 		display->image->data = NULL;
@@ -185,9 +167,9 @@ internal void resize_destination_image(source_image *source, display_image *disp
 	display->width = new_width;
 	display->height = new_height;
 	display->image = XCreateImage(display->display, display->visual,
-					display->depth, ZPixmap,
-					0, (char *)display->pixels,
-					new_width, new_height, 32, new_pitch);
+				      display->depth, ZPixmap,
+				      0, (char *)display->pixels,
+				      new_width, new_height, 32, new_pitch);
 }
 
 internal int init_sound(alsa_stream *sound) {
@@ -285,7 +267,7 @@ void startup_sound(alsa_stream sound) {
 	play_sine_wave(&sound, 864.81380, 0.07);
 	play_sine_wave(&sound, 1000.8138, 0.07);
 	play_sine_wave(&sound, 1400.8138, 0.07);
-	play_sine_wave(&sound, 0.0, 0.1);
+	play_sine_wave(&sound, 0.0, 0.4);
 }
 
 int main() {
@@ -344,9 +326,9 @@ int main() {
 
 	if (!create_source_image(&source_image, &display_image,
 				initial_width, initial_height)) { // initial call with max screen resolution (SCREEN_WIDTH, SCREEN_HEIGHT)
-								// allocates a chunk big enough to eliminate mmap and munmap 
-								// syscalls on resize with only brk left
-								// but lacks performance
+								  // allocates a chunk big enough to eliminate mmap and munmap 
+								  // syscalls on resize with only brk left
+								  // but lacks performance
 		fprintf(stderr, "\nFailed to create initial image\n");
 		// goto cleanup;
 	}
@@ -361,11 +343,12 @@ int main() {
 		performance_counter(&last_counter);
 		int64 last_cycle_count = __rdtsc();
 	#endif
-
-	resize_destination_image(&source_image, &display_image, display_image.width, display_image.height);
+	
+	render_source(&source_image, XOffSet, YOffSet);
+	scale_destination_image(&display_image, display_image.width, display_image.height);
 
 	while (is_running) {
-		
+
 		main_loop_render(&source_image, &display_image, XOffSet, YOffSet);
 		XFlush(display_image.display);
 		XOffSet++;
@@ -378,7 +361,7 @@ int main() {
 			XEvent event;
 			XNextEvent(display_image.display, &event);
 
-			/* TODO:: Write separate functions to reduce the size of a switch statement if that's possible ;( */
+			/* TODO:: Write separate functions to reduce the size of a switch statement */
 			switch (event.type) {
 
 				case (ConfigureNotify): {
@@ -386,7 +369,7 @@ int main() {
 					int current_height = event.xconfigure.height;
 			    
 					if (current_width != display_image.width || current_height != display_image.height) {
-						resize_destination_image(&source_image, &display_image, current_width, current_height);
+						scale_destination_image(&display_image, current_width, current_height);
 						XSync(display_image.display, False);
 					}
 					    
@@ -395,7 +378,6 @@ int main() {
 				case (Expose): {
 				} break;
 
-				// need a workaround for X11 events message queue
 				case (KeyPress): {
 					KeySym keysym;
 					char keybuf[16];
@@ -412,7 +394,7 @@ int main() {
 						case (XK_F11): {
 							if (!is_fullscreen) {
 								XMoveResizeWindow(display_image.display, display_image.window, 0, 0, SCREEN_WIDTH, SCREEN_HEIGHT);
-								resize_destination_image(&source_image, &display_image, SCREEN_WIDTH, SCREEN_HEIGHT);
+								scale_destination_image(&display_image, SCREEN_WIDTH, SCREEN_HEIGHT);
 								is_fullscreen = True;
 								XSync(display_image.display, False);
 							}
@@ -422,7 +404,7 @@ int main() {
 							XOffSet+= 10;
 							YOffSet++;
 							// printf("press\n");
-							play_sine_wave(&sound, 220.24930, 0.09);
+							play_sine_wave(&sound, 220.24930, 0.06);
 						} break;
 
 						case (XK_1): {
@@ -484,7 +466,6 @@ int main() {
 					
 
 					case (XK_w): {
-						// printf("release\n");
 					} break;
 
 					case (XK_W): {
