@@ -97,7 +97,6 @@ typedef struct {
 typedef enum {
 	key_escape,
 	key_f11,
-	key_w, key_a, key_s, key_d,
 	key_up, key_down, key_left, key_right,
 	key_space, key_c, key_f, key_q, key_e,
 	key_1, key_2, key_3, key_4, key_5, key_6, key_7, key_8,
@@ -112,7 +111,7 @@ typedef struct {
 
 internal const KeySym key_table[key_count] = {
 	XK_Escape, XK_F11,
-	XK_w, XK_a, XK_s, XK_d,
+
 	XK_Up, XK_Down, XK_Left, XK_Right,
 	XK_space, XK_c, XK_f, XK_q, XK_e,
 	XK_1, XK_2, XK_3, XK_4, XK_5, XK_6, XK_7, XK_8,
@@ -412,57 +411,23 @@ internal void update_game(game_state *game, input_state *input, alsa_stream *sou
 		return;
 	}
 
+	/* Yaw is a rotation rate, separate from the translation rate below.
+	   Looking around is a small frequent correction, and sharing one rate made
+	   left/right feel twitchy. */
+	const real32 yaw_speed = 1.1f;   /* radians/sec, ~63 deg/sec */
 	const real32 move_speed = 6.0f;
 
-	/* Yaw and the arrow translation are separate rates: looking around is a
-	   small frequent correction, so a shared rate made left/right twitchy.
-	   The arrows translate, so they use a translation rate. */
-	const real32 yaw_speed   = 1.1f;   /* radians/sec, ~63 deg/sec */
-	const real32 arrow_speed = 6.0f;
-
-	/* Movement is view relative, not world relative. W has to walk the way
-	   the camera is facing, so the basis vectors are derived from the same
-	   yaw convention world_to_view uses: at yaw 0 the camera looks down -Z. */
-	real32 forward_amount = 0.0f;
-	real32 strafe_amount  = 0.0f;
-
-	if (input_is_down(input, key_w)) {forward_amount += 1.0f;}
-	if (input_is_down(input, key_s)) {forward_amount -= 1.0f;}
-	if (input_is_down(input, key_d)) {strafe_amount  += 1.0f;}
-	if (input_is_down(input, key_a)) {strafe_amount  -= 1.0f;}
-
-	if (forward_amount != 0.0f || strafe_amount != 0.0f) {
-
-		real32 len = sqrtf(forward_amount*forward_amount + strafe_amount*strafe_amount);
-		real32 f = forward_amount / len;
-		real32 s = strafe_amount  / len;
-
-		real32 sy = sinf(game->angle_yaw);
-		real32 cy = cosf(game->angle_yaw);
-
-		/* forward maps to (0,0,-1) in view space, right maps to (1,0,0) */
-		game->player_x += (-sy * f + cy * s) * move_speed * dt;
-		game->player_z += (-cy * f - sy * s) * move_speed * dt;
-	}
-
-	/* Only the fly mode can leave the surface. In grounded mode the height
-	   is pinned, so WASD can only slide along the ground. */
-	if (player_mode == move_fly) {
-		if (input_is_down(input, key_space)) {game->player_y += move_speed * dt;}
-		if (input_is_down(input, key_c))     {game->player_y -= move_speed * dt;}
-	} else {
-		game->player_y = ground_eye_height;
-	}
-
-	/* The arrows TRANSLATE the character along fixed world axes rather than
-	   rotating the camera:
+	/* MOVEMENT IS THE ARROWS ONLY.
+	   There used to be WASD as well, camera relative, which collided with the
+	   arrows: at the default heading W moved exactly the same way as Down and
+	   D the same as Right, so half the keys were duplicates. One scheme, one
+	   meaning per key:
 
 	     grounded:  up = +Z, down = -Z, right = +X, left = -X
 	     fly mode:  up = +X, down = -X, left and right unchanged
 
 	   These are world axes, so they behave the same wherever the character
-	   stands. Rotation is on Q and E instead, which keeps the camera from
-	   being tied to the direction of travel. */
+	   stands and whatever way the camera points. */
 	real32 axis_x = 0.0f;
 	real32 axis_z = 0.0f;
 
@@ -480,9 +445,19 @@ internal void update_game(game_state *game, input_state *input, alsa_stream *sou
 	if (input_is_down(input, key_left))  {axis_x -= 1.0f;}
 
 	if (axis_x != 0.0f || axis_z != 0.0f) {
+		/* normalised, so a diagonal is not faster than a single axis */
 		real32 len = sqrtf(axis_x*axis_x + axis_z*axis_z);
-		game->player_x += (axis_x / len) * arrow_speed * dt;
-		game->player_z += (axis_z / len) * arrow_speed * dt;
+		game->player_x += (axis_x / len) * move_speed * dt;
+		game->player_z += (axis_z / len) * move_speed * dt;
+	}
+
+	/* Only the fly mode can leave the surface. In grounded mode the height
+	   is pinned, so the arrows can only slide along the ground. */
+	if (player_mode == move_fly) {
+		if (input_is_down(input, key_space)) {game->player_y += move_speed * dt;}
+		if (input_is_down(input, key_c))     {game->player_y -= move_speed * dt;}
+	} else {
+		game->player_y = ground_eye_height;
 	}
 
 	/* Rotation: yaw positive turns LEFT, verified against world_to_view. */
