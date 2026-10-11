@@ -423,8 +423,11 @@ internal void update_game(game_state *game, input_state *input, alsa_stream *sou
 	   D the same as Right, so half the keys were duplicates. One scheme, one
 	   meaning per key:
 
-	     grounded:  up = +Z, down = -Z, right = +X, left = -X
-	     fly mode:  up = +X, down = -X, left and right unchanged
+	     grounded:  up = -Z, down = +Z, right = +X, left = -X
+	     fly mode:  up = -X, down = +X, left and right unchanged
+
+	   Up and down were swapped: the camera looks down -Z, so pressing up now
+	   walks away from the viewer rather than toward them.
 
 	   These are world axes, so they behave the same wherever the character
 	   stands and whatever way the camera points. */
@@ -432,12 +435,12 @@ internal void update_game(game_state *game, input_state *input, alsa_stream *sou
 	real32 axis_z = 0.0f;
 
 	if (player_mode == move_grounded) {
-		if (input_is_down(input, key_up))   {axis_z += 1.0f;}
-		if (input_is_down(input, key_down)) {axis_z -= 1.0f;}
+		if (input_is_down(input, key_up))   {axis_z -= 1.0f;}
+		if (input_is_down(input, key_down)) {axis_z += 1.0f;}
 	} else {
 		/* fly mode remaps the up/down pair onto X */
-		if (input_is_down(input, key_up))   {axis_x += 1.0f;}
-		if (input_is_down(input, key_down)) {axis_x -= 1.0f;}
+		if (input_is_down(input, key_up))   {axis_x -= 1.0f;}
+		if (input_is_down(input, key_down)) {axis_x += 1.0f;}
 	}
 
 	/* left/right are the same in both modes */
