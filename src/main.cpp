@@ -99,7 +99,7 @@ typedef enum {
 	key_f11,
 	key_w, key_a, key_s, key_d,
 	key_up, key_down, key_left, key_right,
-	key_space, key_c, key_f,
+	key_space, key_c, key_f, key_q, key_e,
 	key_1, key_2, key_3, key_4, key_5, key_6, key_7, key_8,
 	key_count
 } input_key;
@@ -114,7 +114,7 @@ internal const KeySym key_table[key_count] = {
 	XK_Escape, XK_F11,
 	XK_w, XK_a, XK_s, XK_d,
 	XK_Up, XK_Down, XK_Left, XK_Right,
-	XK_space, XK_c, XK_f,
+	XK_space, XK_c, XK_f, XK_q, XK_e,
 	XK_1, XK_2, XK_3, XK_4, XK_5, XK_6, XK_7, XK_8,
 };
 
@@ -413,7 +413,12 @@ internal void update_game(game_state *game, input_state *input, alsa_stream *sou
 	}
 
 	const real32 move_speed = 6.0f;
-	const real32 turn_speed = 2.5f;
+
+	/* Yaw and the arrow translation are separate rates: looking around is a
+	   small frequent correction, so a shared rate made left/right twitchy.
+	   The arrows translate, so they use a translation rate. */
+	const real32 yaw_speed   = 1.1f;   /* radians/sec, ~63 deg/sec */
+	const real32 arrow_speed = 6.0f;
 
 	/* Movement is view relative, not world relative. W has to walk the way
 	   the camera is facing, so the basis vectors are derived from the same
@@ -449,15 +454,40 @@ internal void update_game(game_state *game, input_state *input, alsa_stream *sou
 		game->player_y = ground_eye_height;
 	}
 
-	/* Sign convention, verified against world_to_view: raising pitch pushes
-	   the ground up the screen, so positive pitch looks UP. Raising yaw
-	   slides world points to the right, so positive yaw turns LEFT. Both keys
-	   therefore add. Getting these backwards is very easy to miss because the
-	   scene still looks plausible, just steered the wrong way. */
-	if (input_is_down(input, key_up))    {game->angle_pitch += turn_speed * dt;}
-	if (input_is_down(input, key_down))  {game->angle_pitch -= turn_speed * dt;}
-	if (input_is_down(input, key_left))  {game->angle_yaw   += turn_speed * dt;}
-	if (input_is_down(input, key_right)) {game->angle_yaw   -= turn_speed * dt;}
+	/* The arrows TRANSLATE the character along fixed world axes rather than
+	   rotating the camera:
+
+	     grounded:  up = +Z, down = -Z, right = +X, left = -X
+	     fly mode:  up = +X, down = -X, left and right unchanged
+
+	   These are world axes, so they behave the same wherever the character
+	   stands. Rotation is on Q and E instead, which keeps the camera from
+	   being tied to the direction of travel. */
+	real32 axis_x = 0.0f;
+	real32 axis_z = 0.0f;
+
+	if (player_mode == move_grounded) {
+		if (input_is_down(input, key_up))   {axis_z += 1.0f;}
+		if (input_is_down(input, key_down)) {axis_z -= 1.0f;}
+	} else {
+		/* fly mode remaps the up/down pair onto X */
+		if (input_is_down(input, key_up))   {axis_x += 1.0f;}
+		if (input_is_down(input, key_down)) {axis_x -= 1.0f;}
+	}
+
+	/* left/right are the same in both modes */
+	if (input_is_down(input, key_right)) {axis_x += 1.0f;}
+	if (input_is_down(input, key_left))  {axis_x -= 1.0f;}
+
+	if (axis_x != 0.0f || axis_z != 0.0f) {
+		real32 len = sqrtf(axis_x*axis_x + axis_z*axis_z);
+		game->player_x += (axis_x / len) * arrow_speed * dt;
+		game->player_z += (axis_z / len) * arrow_speed * dt;
+	}
+
+	/* Rotation: yaw positive turns LEFT, verified against world_to_view. */
+	if (input_is_down(input, key_q)) {game->angle_yaw += yaw_speed * dt;}
+	if (input_is_down(input, key_e)) {game->angle_yaw -= yaw_speed * dt;}
 
 	/* keep the camera from flipping over the poles, and stop well short of
 	   straight up or down, which is disorienting to fly through */
@@ -703,9 +733,17 @@ typedef struct {
 	v3 a, b, c;
 } scene_triangle;
 
-#define scene_max_triangles 2048
-#define scene_ground_extent 12.0f
-#define scene_ground_step    2.0f
+/* Triangle budget. 25 chunks x (128 ground + up to 192 cube) = 8000, inside
+   the cap. Ground quads are 4 units, not 2: at 2 units the ground alone
+   needed 12800 triangles and silently overflowed, dropping the ground with
+   no error at all. */
+#define scene_max_triangles 12000
+
+#define scene_chunk_size      32.0f
+#define scene_ground_step     4.0f
+#define scene_chunks_radius   2      /* (2*2+1)^2 = 25 chunks around the character */
+#define scene_cubes_per_side  4
+#define scene_cube_spacing    8.0f
 
 static scene_triangle scene[scene_max_triangles];
 static uint32_t scene_triangle_count = 0;
@@ -758,30 +796,73 @@ static void scene_push_cube(real32 cx, real32 cy, real32 cz, real32 size) {
 	}
 }
 
-/* the world the player walks around in, re-centred on the player so the
-   scene is always populated around the camera */
+/* The world streams in chunks keyed on ABSOLUTE world coordinates. The
+   previous version re-generated the ground and cubes around the character
+   every frame, so the whole world slid along with the camera: walking looked
+   like it did nothing and turning appeared to pivot on the world origin
+   rather than on the character, because every landmark was moving with you.
+   Keying on chunk indices means a chunk always holds the same geometry
+   wherever the character is, so the world stays put and is unbounded. */
+static uint32_t scene_hash(int32_t cx, int32_t cz) {
+	uint32_t h = (uint32_t)cx * 73856093u ^ (uint32_t)cz * 19349663u;
+	h ^= h >> 13;
+	h *= 0x5bd1e995u;
+	h ^= h >> 15;
+	return h;
+}
+
+static void build_chunk(int32_t cx, int32_t cz) {
+
+	real32 ox = (real32)cx * scene_chunk_size;
+	real32 oz = (real32)cz * scene_chunk_size;
+
+	/* ground, wound so the normal points up */
+	for (real32 gx = 0.0f; gx < scene_chunk_size; gx += scene_ground_step) {
+		for (real32 gz = 0.0f; gz < scene_chunk_size; gz += scene_ground_step) {
+			real32 x0 = ox + gx, x1 = ox + gx + scene_ground_step;
+			real32 z0 = oz + gz, z1 = oz + gz + scene_ground_step;
+			scene_push(v3_make(x0, 0, z0), v3_make(x0, 0, z1), v3_make(x1, 0, z0));
+			scene_push(v3_make(x1, 0, z0), v3_make(x0, 0, z1), v3_make(x1, 0, z1));
+		}
+	}
+
+	uint32_t seed = scene_hash(cx, cz);
+	real32 cell = scene_chunk_size / (real32)scene_cubes_per_side;
+
+	for (int i = 0; i < scene_cubes_per_side; ++i) {
+		for (int j = 0; j < scene_cubes_per_side; ++j) {
+
+			uint32_t roll = seed + (uint32_t)(i * 92837111u) + (uint32_t)(j * 689287499u);
+			roll ^= roll >> 16;
+
+			/* about half the cells carry a block, so the field has gaps */
+			if ((roll % 100u) >= 55u) {continue;}
+
+			real32 size = 1.0f + (real32)((roll >> 8) % 3u) * 0.5f;
+			real32 bx = ox + (real32)i * cell + cell * 0.5f;
+			real32 bz = oz + (real32)j * cell + cell * 0.5f;
+
+			/* jitter inside the cell, also from the hash, so the blocks are
+			   not on a perfect lattice */
+			real32 jx = (real32)((roll >> 16) % 100u) / 100.0f - 0.5f;
+			real32 jz = (real32)((roll >> 24) % 100u) / 100.0f - 0.5f;
+
+			scene_push_cube(bx + jx * cell * 0.5f, size * 0.5f,
+			                bz + jz * cell * 0.5f, size);
+		}
+	}
+}
+
 static void build_scene(const game_state *game) {
 
 	scene_reset();
 
-	real32 gx0 = floorf(game->player_x / scene_ground_step) * scene_ground_step;
-	real32 gz0 = floorf(game->player_z / scene_ground_step) * scene_ground_step;
-	for (real32 gx = gx0 - scene_ground_extent; gx <= gx0 + scene_ground_extent; gx += scene_ground_step) {
-		for (real32 gz = gz0 - scene_ground_extent; gz <= gz0 + scene_ground_extent; gz += scene_ground_step) {
-			/* wound so the normal points up */
-			scene_push(v3_make(gx, 0, gz), v3_make(gx, 0, gz + scene_ground_step), v3_make(gx + scene_ground_step, 0, gz));
-			scene_push(v3_make(gx + scene_ground_step, 0, gz), v3_make(gx, 0, gz + scene_ground_step), v3_make(gx + scene_ground_step, 0, gz + scene_ground_step));
-		}
-	}
+	int32_t pcx = (int32_t)floorf(game->player_x / scene_chunk_size);
+	int32_t pcz = (int32_t)floorf(game->player_z / scene_chunk_size);
 
-	real32 bx0 = floorf(game->player_x / 4.0f) * 4.0f - 8.0f;
-	real32 bz0 = floorf(game->player_z / 4.0f) * 4.0f - 8.0f;
-	for (int gx = 0; gx < 5; ++gx) {
-		for (int gz = 0; gz < 5; ++gz) {
-			real32 bx = bx0 + gx*4.0f;
-			real32 bz = bz0 + gz*4.0f;
-			if (fabsf(bx) < 0.01f && fabsf(bz) < 0.01f) {continue;}
-			scene_push_cube(bx, 0.5f, bz, 1.0f);
+	for (int dz = -scene_chunks_radius; dz <= scene_chunks_radius; ++dz) {
+		for (int dx = -scene_chunks_radius; dx <= scene_chunks_radius; ++dx) {
+			build_chunk(pcx + dx, pcz + dz);
 		}
 	}
 }
