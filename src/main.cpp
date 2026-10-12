@@ -419,45 +419,45 @@ internal void update_game(game_state *game, input_state *input, alsa_stream *sou
 	const real32 yaw_speed = 1.1f;   /* radians/sec, ~63 deg/sec */
 	const real32 move_speed = 6.0f;
 
-	/* MOVEMENT IS THE ARROWS ONLY.
-	   There used to be WASD as well, camera relative, which collided with the
-	   arrows: at the default heading W moved exactly the same way as Down and
-	   D the same as Right, so half the keys were duplicates. One scheme, one
-	   meaning per key:
+	/* MOVEMENT IS THE ARROWS ONLY, and they follow the view.
+	   Turning with Q or E has to change which way you walk: press up after
+	   turning and you go the way you are now looking. These used to be fixed
+	   world axes instead, so up always walked world -Z no matter where you
+	   looked, which meant up walked sideways or backwards after a turn.
 
-	     grounded:  up = -Z, down = +Z, right = +X, left = -X
-	     fly mode:  up = -X, down = +X, left and right unchanged
+	   The basis comes from the same yaw convention world_to_view uses, so the
+	   arrows and the camera can never disagree about which way is forward:
 
-	   Up and down were swapped: the camera looks down -Z, so pressing up now
-	   walks away from the viewer rather than toward them.
+	     forward = (-sin(yaw), -cos(yaw))   at yaw 0 that is world -Z
+	     right   = ( cos(yaw), -sin(yaw))   at yaw 0 that is world +X
 
-	   These are world axes, so they behave the same wherever the character
-	   stands and whatever way the camera points. */
-	real32 axis_x = 0.0f;
-	real32 axis_z = 0.0f;
+	   These were derived by solving world_to_view for the world direction
+	   that lands on view -Z, and checked against the camera facing table. */
+	real32 forward_amount = 0.0f;
+	real32 strafe_amount  = 0.0f;
 
-	if (player_mode == move_grounded) {
-		if (input_is_down(input, key_up))   {axis_z -= 1.0f;}
-		if (input_is_down(input, key_down)) {axis_z += 1.0f;}
-	} else {
-		/* fly mode remaps the up/down pair onto X */
-		if (input_is_down(input, key_up))   {axis_x -= 1.0f;}
-		if (input_is_down(input, key_down)) {axis_x += 1.0f;}
-	}
+	if (input_is_down(input, key_up))    {forward_amount += 1.0f;}
+	if (input_is_down(input, key_down))  {forward_amount -= 1.0f;}
+	if (input_is_down(input, key_right)) {strafe_amount  += 1.0f;}
+	if (input_is_down(input, key_left))  {strafe_amount  -= 1.0f;}
 
-	/* left/right are the same in both modes */
-	if (input_is_down(input, key_right)) {axis_x += 1.0f;}
-	if (input_is_down(input, key_left))  {axis_x -= 1.0f;}
-
-	if (axis_x != 0.0f || axis_z != 0.0f) {
+	if (forward_amount != 0.0f || strafe_amount != 0.0f) {
 		/* normalised, so a diagonal is not faster than a single axis */
-		real32 len = sqrtf(axis_x*axis_x + axis_z*axis_z);
-		game->player_x += (axis_x / len) * move_speed * dt;
-		game->player_z += (axis_z / len) * move_speed * dt;
+		real32 len = sqrtf(forward_amount*forward_amount + strafe_amount*strafe_amount);
+		real32 f = forward_amount / len;
+		real32 s = strafe_amount  / len;
+
+		real32 sy = sinf(game->angle_yaw);
+		real32 cy = cosf(game->angle_yaw);
+
+		game->player_x += (-sy * f + cy * s) * move_speed * dt;
+		game->player_z += (-cy * f - sy * s) * move_speed * dt;
 	}
 
 	/* Only the fly mode can leave the surface. In grounded mode the height
-	   is pinned, so the arrows can only slide along the ground. */
+	   is pinned, so the arrows can only slide along the ground. Height is
+	   space and c, not the up and down arrows: those steer, the same as in
+	   grounded mode, so turning works identically in both. */
 	if (player_mode == move_fly) {
 		if (input_is_down(input, key_space)) {game->player_y += move_speed * dt;}
 		if (input_is_down(input, key_c))     {game->player_y -= move_speed * dt;}
