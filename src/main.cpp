@@ -506,8 +506,15 @@ typedef struct { real32 x, y, z; } v3;
 #define sky_horizon_g 100.0f
 #define sky_horizon_b 155.0f
 
-#define fog_near 10.0f
-#define fog_far  30.0f
+/* Fog has to COMPLETE before the nearest edge of the loaded world, otherwise
+   the character sees a different amount of space depending on which way it
+   looks. The chunk grid is centred on the chunk the character is standing in,
+   not on the character, so the guaranteed minimum reach in every direction is
+   exactly scene_chunk_size * scene_chunks_radius = 64 units and the reach
+   varies between 64 and 96. Fully fogging at 46 leaves margin inside that
+   floor, so the world boundary can never show up in any direction. */
+#define fog_near 12.0f
+#define fog_far  46.0f
 
 internal v3 v3_make(real32 x, real32 y, real32 z) {
 	v3 r; r.x = x; r.y = y; r.z = z; return r;
