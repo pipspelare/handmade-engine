@@ -485,13 +485,32 @@ static void vk_mat4_view(float *m, float cam_x, float cam_y, float cam_z,
 	float cy = cosf(yaw),   sy = sinf(yaw);
 	float cp = cosf(pitch), sp = sinf(pitch);
 
-	float r0[3] = { cy,      0.0f, -sy       };
-	float r1[3] = { -sp*sy,  cp,   -sp*cy    };
-	float r2[3] = { cp*sy,   sp,    cp*cy    };
+	/* Columns, not rows: Vulkan and GLSL both take mat4 as four columns and
+	   the shader evaluates view_proj * vec4(pos, 1).
 
-	float tx = r0[0]*cam_x + r0[1]*cam_y + r0[2]*cam_z;
-	float ty = r1[0]*cam_x + r1[1]*cam_y + r1[2]*cam_z;
-	float tz = r2[0]*cam_x + r2[1]*cam_y + r2[2]*cam_z;
+	   These must be exactly world_to_view's matrix. world_to_view is the
+	   reference the software rasteriser uses, and this one used to be its
+	   transpose, which yawed the opposite way and ignored pitch entirely
+	   (column 0 held the pitch-zero value). Any disagreement here means the
+	   GPU shows a different world from the software path.
+
+	   Column c is how the corresponding world axis maps into view space:
+	     x -> ( cy, -sp*sy,  cp*sy)
+	     y -> (  0,   cp,     sp   )
+	     z -> (-sy, -sp*cy,  cp*cy )
+	   which is yaw first, then pitch, matching world_to_view's order. */
+	float r0[3] = { cy,      -sp*sy,  cp*sy };
+	float r1[3] = { 0.0f,    cp,      sp     };
+	float r2[3] = { -sy,     -sp*cy,  cp*cy  };
+
+	/* Translation is -(R * camera), so the camera itself maps to the view
+	   origin. R * camera picks the x component out of EVERY column, not the
+	   camera dot every row: dotting each row with the camera is R transposed
+	   times camera, which only agrees when yaw and pitch are zero. That is
+	   why the world looked right at spawn and drifted once you turned. */
+	float tx = r0[0]*cam_x + r1[0]*cam_y + r2[0]*cam_z;
+	float ty = r0[1]*cam_x + r1[1]*cam_y + r2[1]*cam_z;
+	float tz = r0[2]*cam_x + r1[2]*cam_y + r2[2]*cam_z;
 
 	for (int row = 0; row < 3; ++row) {
 		m[row]      = r0[row];

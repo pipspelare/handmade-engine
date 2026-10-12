@@ -99,6 +99,7 @@ typedef enum {
 	key_f11,
 	key_up, key_down, key_left, key_right,
 	key_space, key_c, key_f, key_q, key_e,
+	key_look_up, key_look_down,
 	key_1, key_2, key_3, key_4, key_5, key_6, key_7, key_8,
 	key_count
 } input_key;
@@ -114,6 +115,7 @@ internal const KeySym key_table[key_count] = {
 
 	XK_Up, XK_Down, XK_Left, XK_Right,
 	XK_space, XK_c, XK_f, XK_q, XK_e,
+	XK_r, XK_v,
 	XK_1, XK_2, XK_3, XK_4, XK_5, XK_6, XK_7, XK_8,
 };
 
@@ -467,6 +469,17 @@ internal void update_game(game_state *game, input_state *input, alsa_stream *sou
 	if (input_is_down(input, key_q)) {game->angle_yaw += yaw_speed * dt;}
 	if (input_is_down(input, key_e)) {game->angle_yaw -= yaw_speed * dt;}
 
+	/* Pitch is the only way to look up or down. Without it the camera can
+	   only yaw, so the ground directly under the character and anything
+	   above the horizon can never be seen.
+
+	   Sign, measured rather than assumed: as pitch rises, ground points move
+	   UP the screen, which means the horizon rises, which means the camera
+	   tilted DOWN. So looking down is a positive pitch, and the sky anchor
+	   (horizon_y = half_h - focal*tan(pitch)) follows the same convention. */
+	if (input_is_down(input, key_look_up))   {game->angle_pitch -= yaw_speed * dt;}
+	if (input_is_down(input, key_look_down)) {game->angle_pitch += yaw_speed * dt;}
+
 	/* keep the camera from flipping over the poles, and stop well short of
 	   straight up or down, which is disorienting to fly through */
 	const real32 pitch_limit = 1.0f;
@@ -638,8 +651,25 @@ internal void raster_triangle(source_image *source,
 }
 
 /* one lit, depth-tested triangle from world space to screen */
+/* Scene triangle, shared by both renderers. Declared here rather than beside
+   the scene builder because the software rasteriser below already needs it.
+   is_marker marks the ring that stands in for the character, which is drawn
+   emissive instead of being run through the lighting model. */
+typedef struct {
+	v3 a, b, c;
+	uint8 is_marker;
+} scene_triangle;
+
+/* Marker colour: warm amber against the cool blue grey of everything else,
+   so the ring reads clearly at any distance. */
+#define marker_col_r 255.0f
+#define marker_col_g 170.0f
+#define marker_col_b  40.0f
+
 internal void draw_triangle(source_image *source, game_state *game,
-                            v3 w0, v3 w1, v3 w2) {
+                            const scene_triangle *tri) {
+
+	const v3 w0 = tri->a, w1 = tri->b, w2 = tri->c;
 
 	/* backface cull in world space using the signed area */
 	v3 normal = v3_normalize(v3_cross(v3_sub(w1, w0), v3_sub(w2, w0)));
@@ -647,14 +677,22 @@ internal void draw_triangle(source_image *source, game_state *game,
 	if (v3_dot(normal, to_camera) <= 0.0f) {return;}
 
 	/* flat shading. The light is kept well off vertical so the ground
-	   plane does not sit at full lambert and blow out to white. */
-	v3 light = v3_normalize(v3_make(-0.45f, 0.55f, -0.35f));
-	real32 lambert = v3_dot(normal, light);
-	if (lambert < 0.0f) {lambert = 0.0f;}
+	   plane does not sit at full lambert and blow out to white. Marker
+	   triangles are emissive and skip this entirely. */
+	uint8 r, g, b;
+	if (tri->is_marker) {
+		r = (uint8)marker_col_r;
+		g = (uint8)marker_col_g;
+		b = (uint8)marker_col_b;
+	} else {
+		v3 light = v3_normalize(v3_make(-0.45f, 0.55f, -0.35f));
+		real32 lambert = v3_dot(normal, light);
+		if (lambert < 0.0f) {lambert = 0.0f;}
 
-	uint8 r = (uint8)(30.0f + 185.0f * lambert);
-	uint8 g = (uint8)(45.0f + 160.0f * lambert);
-	uint8 b = (uint8)(85.0f + 120.0f * lambert);
+		r = (uint8)(30.0f + 185.0f * lambert);
+		g = (uint8)(45.0f + 160.0f * lambert);
+		b = (uint8)(85.0f + 120.0f * lambert);
+	}
 
 	v3 view[3] = {world_to_view(w0, game), world_to_view(w1, game), world_to_view(w2, game)};
 
@@ -713,10 +751,8 @@ global_variable bool use_vulkan = true;	/* F2 flips between the GPU and software
 /* One shared description of the scene, consumed by both renderers.
    Keeping the geometry in a single place is what makes comparing the two
    paths a meaningful test: any difference in the output is a difference in
-   the renderer, not in the scene it was handed. */
-typedef struct {
-	v3 a, b, c;
-} scene_triangle;
+   the renderer, not in the scene it was handed. The type itself is declared
+   earlier, next to draw_triangle, which needs it too. */
 
 /* Triangle budget. 25 chunks x (128 ground + up to 192 cube) = 8000, inside
    the cap. Ground quads are 4 units, not 2: at 2 units the ground alone
@@ -741,6 +777,74 @@ static void scene_push(v3 a, v3 b, v3 c) {
 	scene[scene_triangle_count - 1].a = a;
 	scene[scene_triangle_count - 1].b = b;
 	scene[scene_triangle_count - 1].c = c;
+	scene[scene_triangle_count - 1].is_marker = 0;
+}
+
+/* Same as scene_push but tagged, so both renderers paint it in the marker
+   colour instead of running it through the lighting model. */
+static void scene_push_marker(v3 a, v3 b, v3 c) {
+	if (scene_triangle_count >= scene_max_triangles) {return;}
+	scene_triangle_count++;
+	scene[scene_triangle_count - 1].a = a;
+	scene[scene_triangle_count - 1].b = b;
+	scene[scene_triangle_count - 1].c = c;
+	scene[scene_triangle_count - 1].is_marker = 1;
+}
+
+/* Where the character is. In first person the character IS the camera, so
+   it cannot be drawn: it sits exactly at the view origin. That makes it
+   impossible to see that turning rotates around the character rather than
+   around some fixed point in the world. This ring is the visible stand-in:
+   it is pinned to the character's own X and Z, so when the camera turns,
+   the ring turns with it and the world is seen to swing around it.
+
+   Drawn as a ring plus four axis spokes, because the controls are axis
+   based and the spokes show which way world +X and +Z actually point on
+   screen. */
+#define marker_inner_radius 0.85f
+#define marker_outer_radius 1.15f
+#define marker_spoke_outer  2.40f
+#define marker_height      0.02f	/* just off the ground, no z fighting */
+
+static void build_marker(const game_state *game) {
+
+	const real32 cx = game->player_x;
+	const real32 cz = game->player_z;
+	const real32 y  = marker_height;
+
+	/* Ring, one quad per segment. Wound the same way as the ground quads
+	   so the outward face is up and backface culling keeps it visible. */
+	const int segments = 32;
+	for (int i = 0; i < segments; ++i) {
+		real32 a0 = (real32)i       / (real32)segments * 6.2831853f;
+		real32 a1 = (real32)(i + 1) / (real32)segments * 6.2831853f;
+
+		v3 i0 = v3_make(cx + cosf(a0) * marker_inner_radius, y, cz + sinf(a0) * marker_inner_radius);
+		v3 i1 = v3_make(cx + cosf(a1) * marker_inner_radius, y, cz + sinf(a1) * marker_inner_radius);
+		v3 o0 = v3_make(cx + cosf(a0) * marker_outer_radius, y, cz + sinf(a0) * marker_outer_radius);
+		v3 o1 = v3_make(cx + cosf(a1) * marker_outer_radius, y, cz + sinf(a1) * marker_outer_radius);
+
+		scene_push_marker(i0, i1, o0);
+		scene_push_marker(i1, o1, o0);
+	}
+
+	/* Four spokes along the world axes, pointing outward from the ring. */
+	real32 axes[4][2] = {{1.0f, 0.0f}, {-1.0f, 0.0f}, {0.0f, 1.0f}, {0.0f, -1.0f}};
+	for (int s = 0; s < 4; ++s) {
+		real32 ax = axes[s][0], az = axes[s][1];
+		real32 px = -az * 0.10f, pz = ax * 0.10f;	/* 45 degrees off the spoke */
+
+		real32 bx = cx + ax * marker_outer_radius, bz = cz + az * marker_outer_radius;
+		real32 tx = cx + ax * marker_spoke_outer,  tz = cz + az * marker_spoke_outer;
+
+		v3 b1 = v3_make(bx - px, y, bz - pz);
+		v3 b2 = v3_make(bx + px, y, bz + pz);
+		v3 t1 = v3_make(tx - px, y, tz - pz);
+		v3 t2 = v3_make(tx + px, y, tz + pz);
+
+		scene_push_marker(b1, b2, t1);
+		scene_push_marker(b2, t2, t1);
+	}
 }
 
 /* Emit a cube as triangles, fixing each quad's winding from the geometry so
@@ -850,6 +954,9 @@ static void build_scene(const game_state *game) {
 			build_chunk(pcx + dx, pcz + dz);
 		}
 	}
+
+	/* The marker goes last so it lands on top of the ground it sits on. */
+	build_marker(game);
 }
 
 /* Flat lambert, evaluated once per face on the CPU so the GPU path only has
@@ -866,6 +973,20 @@ static void scene_face_color(v3 w0, v3 w1, v3 w2, float *out_r, float *out_g, fl
 	*out_r = (30.0f  + 185.0f * lambert) / 255.0f;
 	*out_g = (45.0f  + 160.0f * lambert) / 255.0f;
 	*out_b = (85.0f  + 120.0f * lambert) / 255.0f;
+}
+
+/* One place that decides a triangle's colour, so the software rasteriser and
+   the Vulkan path cannot drift apart. */
+static void scene_triangle_color(const scene_triangle *tri,
+                                 float *out_r, float *out_g, float *out_b) {
+
+	if (tri->is_marker) {
+		*out_r = marker_col_r / 255.0f;
+		*out_g = marker_col_g / 255.0f;
+		*out_b = marker_col_b / 255.0f;
+		return;
+	}
+	scene_face_color(tri->a, tri->b, tri->c, out_r, out_g, out_b);
 }
 
 internal void render_frame(source_image *source, display_image *display, game_state *game) {
@@ -912,7 +1033,7 @@ internal void render_frame(source_image *source, display_image *display, game_st
 	} else {
 		build_scene(game);
 		for (uint32_t i = 0; i < scene_triangle_count; ++i) {
-			draw_triangle(source, game, scene[i].a, scene[i].b, scene[i].c);
+			draw_triangle(source, game, &scene[i]);
 		}
 	}
 
@@ -956,7 +1077,7 @@ static uint32_t build_scene_vertices(const game_state *game, vk_vertex *out,
 		if (fog > 1.0f) {fog = 1.0f;}
 
 		float r, g, b;
-		scene_face_color(tri->a, tri->b, tri->c, &r, &g, &b);
+		scene_triangle_color(tri, &r, &g, &b);
 		r = r + (sky_horizon_r / 255.0f - r) * fog;
 		g = g + (sky_horizon_g / 255.0f - g) * fog;
 		b = b + (sky_horizon_b / 255.0f - b) * fog;
