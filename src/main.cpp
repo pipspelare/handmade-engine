@@ -1162,6 +1162,48 @@ static void mouse_warp_to_centre(const display_image *d) {
 	             0, 0, 0, 0, mouse_root_cx, mouse_root_cy);
 }
 
+/* A 1x1 cursor with every pixel zero. Cursors are depth 1, so a zero bit is
+   transparent, which gives a cursor that draws nothing. The pointer is pinned
+   to the centre of the window while the grab is held, so leaving it visible
+   just parks a stray arrow in the middle of the screen. */
+static Cursor mouse_blank_cursor = None;
+
+static void mouse_hide_cursor(const display_image *d) {
+
+	if (mouse_blank_cursor == None) {
+		/* XFillRectangle takes its colour from the GC, not as an argument,
+		   so the foreground has to be set to zero first. A zero bit in a
+		   depth 1 cursor is transparent, which is what makes this invisible. */
+		Pixmap pm = XCreatePixmap(d->display, d->window, 1, 1, (unsigned int)1);
+
+		XGCValues gcv;
+		gcv.foreground = 0;
+		gcv.background = 0;
+		GC gc = XCreateGC(d->display, pm, GCForeground | GCBackground, &gcv);
+		XFillRectangle(d->display, pm, gc, 0, 0, 1, 1);
+		XFreeGC(d->display, gc);
+
+		/* fore and back are XColor pointers, not pixel values. Both are zero,
+		   and for a monochrome cursor the server ignores the colour anyway. */
+		XColor zero;
+		zero.red = zero.green = zero.blue = 0;
+		zero.pixel = 0;
+		zero.flags = 0;
+		zero.pad = 0;
+
+		mouse_blank_cursor = XCreatePixmapCursor(d->display, pm, pm,
+		                                        &zero, &zero, 0, 0);
+		XFreePixmap(d->display, pm);
+	}
+
+	XDefineCursor(d->display, d->window, mouse_blank_cursor);
+	XDefineCursor(d->display, d->window, mouse_blank_cursor);
+}
+
+static void mouse_show_cursor(const display_image *d) {
+	XDefineCursor(d->display, d->window, None);
+}
+
 /* Grab the pointer and park it in the middle. owner_events is True so the
    engine keeps seeing motion even when the cursor would otherwise leave. */
 static void mouse_grab(const display_image *d) {
@@ -1173,6 +1215,7 @@ static void mouse_grab(const display_image *d) {
 	             GrabModeAsync, GrabModeAsync,
 	             None, None, CurrentTime);
 	mouse_warp_to_centre(d);
+	mouse_hide_cursor(d);
 	XSync(d->display, False);
 
 	mouse_grabbed = true;
@@ -1181,6 +1224,7 @@ static void mouse_grab(const display_image *d) {
 static void mouse_release(const display_image *d) {
 	if (!mouse_grabbed || !d->display) {return;}
 	XUngrabPointer(d->display, CurrentTime);
+	mouse_show_cursor(d);
 	XSync(d->display, False);
 	mouse_grabbed = false;
 }
@@ -1663,6 +1707,10 @@ int main(int argc, char **argv) {
 
 	if (vk.initialised) {
 		vk_shutdown(&vk);
+	}
+
+	if (mouse_blank_cursor != None) {
+		XFreeCursor(display_image.display, mouse_blank_cursor);
 	}
 
 	XDestroyImage(source_image.image);
