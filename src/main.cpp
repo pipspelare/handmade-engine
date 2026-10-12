@@ -99,7 +99,7 @@ typedef enum {
 	key_f11,
 	key_up, key_down, key_left, key_right,
 	key_space, key_c, key_f, key_q, key_e,
-	key_look_up, key_look_down,
+	key_look_up, key_look_down, key_mouse_toggle,
 	key_1, key_2, key_3, key_4, key_5, key_6, key_7, key_8,
 	key_count
 } input_key;
@@ -108,6 +108,12 @@ typedef struct {
 	bool is_down[key_count];	// currently held
 	bool pressed[key_count];	// went down since last update
 	bool released[key_count];	// went up since last update
+
+	/* Mouse look, accumulated in radians between updates and consumed by the
+	   simulation. Held outside the key table because a mouse reports
+	   relative motion, not a key that is down or up. */
+	real32 look_yaw;		// + turns left, matching angle_yaw
+	real32 look_pitch;		// + looks down, matching angle_pitch
 } input_state;
 
 internal const KeySym key_table[key_count] = {
@@ -115,7 +121,7 @@ internal const KeySym key_table[key_count] = {
 
 	XK_Up, XK_Down, XK_Left, XK_Right,
 	XK_space, XK_c, XK_f, XK_q, XK_e,
-	XK_r, XK_v,
+	XK_r, XK_v, XK_m,
 	XK_1, XK_2, XK_3, XK_4, XK_5, XK_6, XK_7, XK_8,
 };
 
@@ -464,6 +470,14 @@ internal void update_game(game_state *game, input_state *input, alsa_stream *sou
 	} else {
 		game->player_y = ground_eye_height;
 	}
+
+	/* Mouse look: the same two rotations as Q/E and R/V, from relative
+	   pointer motion instead of held keys. Applied before the pitch clamp
+	   below so a large flick cannot push the camera past the limit. */
+	game->angle_yaw   += input->look_yaw;
+	game->angle_pitch += input->look_pitch;
+	input->look_yaw    = 0.0f;
+	input->look_pitch  = 0.0f;
 
 	/* Rotation: yaw positive turns LEFT, verified against world_to_view. */
 	if (input_is_down(input, key_q)) {game->angle_yaw += yaw_speed * dt;}
@@ -1089,6 +1103,89 @@ static uint32_t build_scene_vertices(const game_state *game, vk_vertex *out,
 	return written;
 }
 
+/* MOUSE LOOK :: drives the same two rotations as Q/E and R/V.
+ *
+ * The pointer is grabbed and kept pinned to the centre of the window, so
+ * motion arrives as a stream of small relative deltas instead of running
+ * into the screen edge. This is the only reliable way to turn continuously
+ * without the cursor escaping.
+ *
+ * Everything here is in ROOT coordinates, not window coordinates. That is
+ * deliberate. With a pointer grab active the x/y on MotionNotify are not
+ * reliably window relative, and XWarpPointer with a NULL destination window
+ * does not reliably mean window relative either. Mixing the two is how this
+ * ended up applying a 200 pixel drag as 21 radians of yaw. x_root is always
+ * root relative and XWarpPointer against an explicit root window is always
+ * root relative, so using only those removes the ambiguity entirely.
+ *
+ * Radians per pixel of mouse travel. A 100 pixel nudge is about 14 degrees,
+ * a drag across the 900 pixel window about 129 degrees.
+ */
+#define mouse_sensitivity 0.0025f
+
+/* A delta larger than the window is not a real flick, it is the pointer
+   being teleported: grabbing it, a window manager move, or coming back from
+   another application. Acting on one of those spins the camera wildly, so
+   they are dropped instead. */
+#define mouse_spurious_delta 2000
+
+static bool mouse_grabbed  = false;
+static int  mouse_root_cx  = 0;	/* window centre, in root coordinates */
+static int  mouse_root_cy  = 0;
+static int  mouse_last_rx  = 0;	/* last seen pointer position, root coords */
+static int  mouse_last_ry  = 0;
+
+static void mouse_recentre(const display_image *d) {
+	Display *dpy = d->display;
+	Window child;
+	int rx = 0, ry = 0;
+	XTranslateCoordinates(dpy, d->window, DefaultRootWindow(dpy),
+	                     0, 0, &rx, &ry, &child);
+	mouse_root_cx = rx + d->width  / 2;
+	mouse_root_cy = ry + d->height / 2;
+	mouse_last_rx = mouse_root_cx;
+	mouse_last_ry = mouse_root_cy;
+}
+
+/* Warp the pointer back to the centre. Using the root window explicitly is
+   what makes these coordinates unambiguous. */
+static void mouse_warp_to_centre(const display_image *d) {
+	XWarpPointer(d->display, None, DefaultRootWindow(d->display),
+	             0, 0, 0, 0, mouse_root_cx, mouse_root_cy);
+}
+
+/* Grab the pointer and park it in the middle. owner_events is True so the
+   engine keeps seeing motion even when the cursor would otherwise leave. */
+static void mouse_grab(const display_image *d) {
+	if (mouse_grabbed || !d->display) {return;}
+
+	mouse_recentre(d);
+	XGrabPointer(d->display, d->window, True,
+	             ButtonPressMask | ButtonReleaseMask | PointerMotionMask,
+	             GrabModeAsync, GrabModeAsync,
+	             None, None, CurrentTime);
+	mouse_warp_to_centre(d);
+	XSync(d->display, False);
+
+	mouse_grabbed = true;
+}
+
+static void mouse_release(const display_image *d) {
+	if (!mouse_grabbed || !d->display) {return;}
+	XUngrabPointer(d->display, CurrentTime);
+	XSync(d->display, False);
+	mouse_grabbed = false;
+}
+
+/* Called after a resize: the old centre is stale. Re-warp only if the
+   pointer is still held, otherwise a released cursor would jump. */
+static void mouse_regrab_if_held(const display_image *d) {
+	if (!mouse_grabbed) {return;}
+	mouse_recentre(d);
+	mouse_warp_to_centre(d);
+	XSync(d->display, False);
+}
+
 int main(int argc, char **argv) {
 
 	/* The renderer is chosen at startup rather than toggled at runtime.
@@ -1231,6 +1328,12 @@ int main(int argc, char **argv) {
 	uint64 next_present;
 	performance_counter(&next_present);
 
+	/* Take the pointer once the window has its real size. Grabbing before
+	   the first resize would park it at a centre that is about to move. */
+	mouse_recentre(&display_image);
+	mouse_grab(&display_image);
+	fprintf(stderr, "mouse look on: move to turn and look, M releases, Esc quits\n");
+
 	while (is_running) {
 
 		/* 1:: drain events into input state */
@@ -1249,6 +1352,42 @@ int main(int argc, char **argv) {
 						XSync(display_image.display, False);
 					}
 					    
+
+					/* the grab centre follows a resize, otherwise the first
+					   motion event after one reports a huge bogus delta */
+					mouse_recentre(&display_image);
+					mouse_regrab_if_held(&display_image);
+				} break;
+
+				case (MotionNotify): {
+					if (!mouse_grabbed) {break;}
+
+					int dx = event.xmotion.x_root - mouse_last_rx;
+					int dy = event.xmotion.y_root - mouse_last_ry;
+
+					/* A grab, a window move or coming back from another
+					   application all teleport the pointer. Acting on that
+					   would snap the camera round, so drop it and re-centre. */
+					if (dx >  mouse_spurious_delta || dx < -mouse_spurious_delta ||
+					    dy >  mouse_spurious_delta || dy < -mouse_spurious_delta) {
+						mouse_recentre(&display_image);
+						mouse_warp_to_centre(&display_image);
+						break;
+					}
+
+					/* Both signs measured against the engine conventions: yaw
+					   positive turns left, so dragging right turns right and
+					   subtracts; pitch positive looks down, and the y axis
+					   grows downward, so dragging down adds. */
+					input.look_yaw   -= (real32)dx * mouse_sensitivity;
+					input.look_pitch += (real32)dy * mouse_sensitivity;
+
+					/* Record the centre before warping, so the motion event
+					   the warp itself raises reports a delta of zero rather
+					   than a jump back across the screen. */
+					mouse_last_rx = mouse_root_cx;
+					mouse_last_ry = mouse_root_cy;
+					mouse_warp_to_centre(&display_image);
 				} break;
 
 				case (Expose): {
@@ -1265,6 +1404,19 @@ int main(int argc, char **argv) {
 
 					if (keysym == XK_p) {
 						use_2d_pattern = !use_2d_pattern;
+					}
+
+					/* M releases or re-takes the pointer. Escape still quits, so
+					   without this there would be no way to get the cursor back
+					   without leaving the game. */
+					if (keysym == XK_m) {
+						if (mouse_grabbed) {
+							mouse_release(&display_image);
+							fprintf(stderr, "mouse look off (M to resume)\n");
+						} else {
+							mouse_grab(&display_image);
+							fprintf(stderr, "mouse look on\n");
+						}
 					}
 
 					if (keysym == XK_f) {
@@ -1449,6 +1601,10 @@ int main(int argc, char **argv) {
 		#endif
 
 	}	 
+
+	/* hand the cursor back before tearing the window down, or it stays
+	   pinned to the centre until the pointer leaves the screen */
+	mouse_release(&display_image);
 
 	if (vk.initialised) {
 		vk_shutdown(&vk);
