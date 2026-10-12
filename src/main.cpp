@@ -1123,17 +1123,25 @@ static uint32_t build_scene_vertices(const game_state *game, vk_vertex *out,
  */
 #define mouse_sensitivity 0.0025f
 
-/* A delta larger than the window is not a real flick, it is the pointer
-   being teleported: grabbing it, a window manager move, or coming back from
-   another application. Acting on one of those spins the camera wildly, so
-   they are dropped instead. */
-#define mouse_spurious_delta 2000
+/* Hard cap on events handled in one frame, so a flood of input can never
+   stop the frame from being drawn. */
+#define max_events_per_frame 512
 
+static long events_dropped  = 0;
 static bool mouse_grabbed  = false;
 static int  mouse_root_cx  = 0;	/* window centre, in root coordinates */
 static int  mouse_root_cy  = 0;
 static int  mouse_last_rx  = 0;	/* last seen pointer position, root coords */
 static int  mouse_last_ry  = 0;
+
+/* Set when a motion event arrived this frame. The position itself is only
+   read once per frame, not once per event: see the drain loop below. */
+static bool mouse_moved     = false;
+
+/* A delta wider than the whole window is not a flick, it is the pointer
+   being teleported: a window manager move, or coming back from another
+   application. Acting on one of those spins the camera wildly, so the apply
+   step drops anything that size. */
 
 static void mouse_recentre(const display_image *d) {
 	Display *dpy = d->display;
@@ -1336,8 +1344,20 @@ int main(int argc, char **argv) {
 
 	while (is_running) {
 
-		/* 1:: drain events into input state */
+		/* 1:: drain events into input state
+
+		   Bounded on purpose. A pointer grab plus a fast mouse can outrun the
+		   drain, and an unbounded while(XPending(...)) would then never reach
+		   the render step at all: the game would sit at a fixed camera and
+		   look frozen. Whatever is left over is picked up next frame, so
+		   nothing is lost, and the leftover count is reported when it happens. */
+		int events_handled = 0;
 		while (XPending(display_image.display)) {
+			if (events_handled >= max_events_per_frame) {
+				events_dropped += XPending(display_image.display);
+				break;
+			}
+			events_handled++;
 			XEvent event;
 			XNextEvent(display_image.display, &event);
 
@@ -1360,34 +1380,30 @@ int main(int argc, char **argv) {
 				} break;
 
 				case (MotionNotify): {
+					/* Record where the pointer is and do nothing else here.
+					   Applying the rotation per event looks right and is wrong:
+					   the X server coalesces pointer motion, so a frame can
+					   deliver one event for a pointer that moved several times,
+					   and any per event reference point throws away everything
+					   in between. Measured: a 240 pixel drag registered as 60.
+
+					   Reading the net offset from the window centre once per
+					   frame is correct whether the server delivers one event or
+					   twenty, and it costs exactly one warp per frame. */
 					if (!mouse_grabbed) {break;}
 
-					int dx = event.xmotion.x_root - mouse_last_rx;
-					int dy = event.xmotion.y_root - mouse_last_ry;
+					/* Ignore an event that lands exactly on the centre. That is
+					   our own re-centre coming back, not the player moving.
+					   Taking it would overwrite the real movement recorded
+					   earlier in the same frame, because only the last event
+					   in the frame is read. Left in, the read is almost always
+					   zero: a 240 pixel drag registered as 30. */
+					if (event.xmotion.x_root == mouse_root_cx &&
+					    event.xmotion.y_root == mouse_root_cy) {break;}
 
-					/* A grab, a window move or coming back from another
-					   application all teleport the pointer. Acting on that
-					   would snap the camera round, so drop it and re-centre. */
-					if (dx >  mouse_spurious_delta || dx < -mouse_spurious_delta ||
-					    dy >  mouse_spurious_delta || dy < -mouse_spurious_delta) {
-						mouse_recentre(&display_image);
-						mouse_warp_to_centre(&display_image);
-						break;
-					}
-
-					/* Both signs measured against the engine conventions: yaw
-					   positive turns left, so dragging right turns right and
-					   subtracts; pitch positive looks down, and the y axis
-					   grows downward, so dragging down adds. */
-					input.look_yaw   -= (real32)dx * mouse_sensitivity;
-					input.look_pitch += (real32)dy * mouse_sensitivity;
-
-					/* Record the centre before warping, so the motion event
-					   the warp itself raises reports a delta of zero rather
-					   than a jump back across the screen. */
-					mouse_last_rx = mouse_root_cx;
-					mouse_last_ry = mouse_root_cy;
-					mouse_warp_to_centre(&display_image);
+					mouse_last_rx = event.xmotion.x_root;
+					mouse_last_ry = event.xmotion.y_root;
+					mouse_moved   = true;
 				} break;
 
 				case (Expose): {
@@ -1467,6 +1483,40 @@ int main(int argc, char **argv) {
 				default: {
 				} break;
 			}	 
+		}
+
+		/* 1b:: apply the mouse look for this frame, once.
+
+		   The pointer is held near the window centre, so its offset from that
+		   centre IS the movement since the last time we re-centred. One warp
+		   per frame re-centres it again, which caps the cost at a single round
+		   trip to the X server per frame no matter how fast the mouse moves.
+
+		   Re-centring raises another motion event, which arrives next frame
+		   with an offset of zero, so it cannot feed back into more warps. */
+		if (mouse_grabbed && mouse_moved) {
+			mouse_moved = false;
+
+			int dx = mouse_last_rx - mouse_root_cx;
+			int dy = mouse_last_ry - mouse_root_cy;
+
+			/* A grab, a window manager move, or coming back from another
+			   application all teleport the pointer. The grab should keep it
+			   inside the window, so anything near the window size means
+			   something else moved it: drop that rather than snap the camera
+			   round. */
+			int limit = (display_image.width  > display_image.height
+			             ? display_image.width : display_image.height) + 1;
+			if (dx <= limit && dx >= -limit && dy <= limit && dy >= -limit) {
+				/* Both signs measured against the engine conventions: yaw
+				   positive turns left, so dragging right turns right and
+				   subtracts; pitch positive looks down, and the y axis grows
+				   downward, so dragging down adds. */
+				input.look_yaw   -= (real32)dx * mouse_sensitivity;
+				input.look_pitch += (real32)dy * mouse_sensitivity;
+			}
+
+			mouse_warp_to_centre(&display_image);
 		}
 
 		/* 2:: STEP 1:: fixed timestep, simulation is decoupled from refresh.
@@ -1587,8 +1637,13 @@ int main(int argc, char **argv) {
 				real64 mc_per_s  = (real64)cycles_elapsed * (real64)COUNTER_FREQUENCY /
 				                   (real64)span / 1000000.0;
 
-				printf("%.1f fps | %.1f updates/s | %.0f Mcycles/s | last frame %d updates\n",
+			printf("%.1f fps | %.1f updates/s | %.0f Mcycles/s | last frame %d updates",
 				       fps, ups, mc_per_s, update_count);
+			if (events_dropped) {
+				printf(" | %ld EVENTS DROPPED", events_dropped);
+				events_dropped = 0;
+			}
+			printf("\n");
 
 				last_report = end_counter;
 				frame_count = 0;
