@@ -104,11 +104,13 @@ typedef struct {
 typedef struct {
 	snd_pcm_t *pcm;
 	snd_pcm_hw_params_t *parameters;
+	snd_pcm_sw_params_t *sw_parameters;
 	snd_pcm_format_t format;
 	snd_pcm_access_t access;
 	uint32 rate = 48000;
 	int channels;
 	real32 last_phase;
+	long dbg_writes = 0;	/* audio: how many buffers the feeder has written */
 
 	/* A feeder thread keeps the PCM fed with silence for the whole time the
 	   engine runs. Stopping and restarting writes is what clicks: ALSA plays
@@ -324,6 +326,7 @@ internal int init_sound(alsa_stream *sound) {
 	}
 
 	snd_pcm_hw_params_alloca(&sound->parameters);
+	snd_pcm_sw_params_alloca(&sound->sw_parameters);
 
 	rc = snd_pcm_hw_params_any(sound->pcm, sound->parameters);
 	if (rc < 0) return rc;
@@ -335,8 +338,36 @@ internal int init_sound(alsa_stream *sound) {
 	if (rc < 0) return rc;
 	rc = snd_pcm_hw_params_set_rate_near(sound->pcm, sound->parameters, &sound->rate, &dir);
 	if (rc < 0) return rc;
+	/* Bound the ALSA buffer.
+
+	   Left at its default, the PulseAudio plugin accepts writes far faster
+	   than real time. The feeder then runs several seconds ahead of the
+	   playback head and everything it queues is heard seconds late: a tone
+	   pressed at wall time 4s was written at stream time 15s, so the number
+	   keys looked dead because the note was still eleven seconds away in the
+	   buffer.
+
+	   Capping the buffer makes writei block once it is full. That
+	   backpressure is what keeps the stream at real time and the latency
+	   small. frames_per_buffer is 1024, so 8 of them is about 85ms at 96kHz. */
+	snd_pcm_uframes_t buffer_frames = (snd_pcm_uframes_t)frames_per_buffer * 8;
+	rc = snd_pcm_hw_params_set_buffer_size_near(sound->pcm, sound->parameters,
+	                                             &buffer_frames);
+	if (rc < 0) return rc;
+
 	rc = snd_pcm_hw_params(sound->pcm, sound->parameters);
 	if (rc < 0) return rc;
+
+	/* Start only once the buffer is full. Otherwise playback begins before
+	   there is anything to play, and the gap is heard as a click. This goes
+	   through sw params because this alsa-lib does not expose the hw params
+	   setter for it. */
+	rc = snd_pcm_sw_params_current(sound->pcm, sound->sw_parameters);
+	if (rc >= 0) {
+		rc = snd_pcm_sw_params_set_start_threshold(sound->pcm, sound->sw_parameters,
+		                                           buffer_frames);
+	}
+	if (rc >= 0) {rc = snd_pcm_sw_params(sound->pcm, sound->sw_parameters);}
 
 	rc = snd_pcm_prepare(sound->pcm);
 	if (rc < 0) return rc;
@@ -438,6 +469,7 @@ static void *sound_feed_thread(void *arg) {
 	while (!sound->stop) {
 		tone_render(sound, buffer, frames_per_buffer);
 
+		sound->dbg_writes++;
 		snd_pcm_sframes_t written = snd_pcm_writei(sound->pcm, buffer, frames_per_buffer);
 		if (written < 0) {
 			written = snd_pcm_recover(sound->pcm, (int32)written, 0);

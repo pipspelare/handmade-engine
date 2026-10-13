@@ -12,7 +12,7 @@ OUT=${TMPDIR:-/tmp}/engine-tests
 mkdir -p "$OUT"
 
 status=0
-for t in controls marker mouse_look equal_space renderer_match; do
+for t in controls marker mouse_look audio equal_space renderer_match; do
     if g++ -Wall -O1 -I"$SRC" -o "$OUT/$t" "$t.c" \
         -lX11 -lvulkan -lm -lasound 2>"$OUT/$t.build"; then
         printf '\n=== %s ===\n' "$t"
