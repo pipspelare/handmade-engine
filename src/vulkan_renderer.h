@@ -1103,6 +1103,14 @@ static void vk_shutdown(vk_context *vk) {
 	if (vk->render_pass)      {vkDestroyRenderPass(vk->device, vk->render_pass, NULL);}
 	if (vk->swapchain)        {vkDestroySwapchainKHR(vk->device, vk->swapchain, NULL);}
 
+	/* Pipelines and buffers are device children, so they have to go before
+	   the device does. The validation layer flags VUID-vkDestroyDevice-
+	   device-05137 for each one left alive, which is how this was found. */
+	if (vk->vertex_buffer)        {vkDestroyBuffer(vk->device, vk->vertex_buffer, NULL);}
+	if (vk->vertex_buffer_memory) {vkFreeMemory(vk->device, vk->vertex_buffer_memory, NULL);}
+	if (vk->pipeline)             {vkDestroyPipeline(vk->device, vk->pipeline, NULL);}
+	if (vk->pipeline_layout)      {vkDestroyPipelineLayout(vk->device, vk->pipeline_layout, NULL);}
+
 	if (vk->device)     {vkDestroyDevice(vk->device, NULL);}
 	if (vk->surface)    {vkDestroySurfaceKHR(vk->instance, vk->surface, NULL);}
 	if (vk->instance)   {vkDestroyInstance(vk->instance, NULL);}

@@ -12,6 +12,7 @@
 #include <unistd.h> // sleep
 #include <math.h>
 #include <alsa/asoundlib.h>
+#include <pthread.h>
 #include <x86intrin.h> // __rdtsc()
 #include "performance_counter.h"
 #include "vector-engine-implementation.h"
@@ -82,6 +83,24 @@ typedef struct {
 
 } source_image;
 
+/* One queued request to play a tone. The game thread pushes these and never
+   blocks; the audio thread pulls them and mixes them into the stream. */
+typedef struct {
+	real32 frequency;
+	uint32 frames;
+} tone_request;
+
+/* The tone currently being mixed out, held by the audio thread. */
+typedef struct {
+	bool    playing;
+	real32  frequency;
+	real32  phase;
+	uint32  frames_left;
+	uint32  frames_total;
+} tone_playing;
+
+#define tone_queue_length 16
+
 typedef struct {
 	snd_pcm_t *pcm;
 	snd_pcm_hw_params_t *parameters;
@@ -90,6 +109,20 @@ typedef struct {
 	uint32 rate = 48000;
 	int channels;
 	real32 last_phase;
+
+	/* A feeder thread keeps the PCM fed with silence for the whole time the
+	   engine runs. Stopping and restarting writes is what clicks: ALSA plays
+	   out the buffer, runs dry, and the gap between draining and the next
+	   write is heard as a pop. */
+	pthread_t       thread;
+	bool            thread_started;
+	volatile bool   stop;
+	pthread_mutex_t lock;
+	tone_request    queue[tone_queue_length];
+	int             queue_head;
+	int             queue_tail;
+	uint32          queue_dropped;
+	tone_playing    active;
 
 } alsa_stream;
 
@@ -311,49 +344,183 @@ internal int init_sound(alsa_stream *sound) {
 	return 0;
 }
 
-// ALSA pleasantly clicks in the ears even with pulseaudio installed
-// probably should constantly fill the sound buffer with zeros aka silence
-internal int32 play_sine_wave(alsa_stream *sound, real32 frequency, real32 seconds) {
+/* The sound buffer is refilled with silence continuously for as long as the
+   engine runs, and tones are mixed into it. This is what the old comment
+   here asked for and never got.
 
-	int16 buffer[frames_per_buffer * sound->channels];
-	real32 phase = sound->last_phase;
-	real32 phase_step = (real32)((2.0 * M_PI * frequency) / (int32)sound->rate);
+   Two separate things were clicking:
 
-	uint32 total_frames = (uint32)(seconds * sound->rate);
-	uint32 frames_left = total_frames;
+     1. Between sounds. Nothing was written at all, so the buffer drained and
+        the hardware ran dry. That gap is audible as a pop, and it is why the
+        engine clicked constantly rather than only on the notes.
 
-	while (frames_left > 0) {
-		int32 frames_to_write = (frames_left > (uint32)frames_per_buffer) ? frames_per_buffer : (int)frames_left;
+     2. On the notes themselves. Each tone started and ended at full
+        amplitude, so the waveform jumped from silence to a sample and back
+        again. Every note had a click baked into both ends.
 
-		for (int i = 0; i < frames_to_write; ++i) {
-			int16 sample = (int16)(sin(phase) * amplitude);
-			
-			for (int ch = 0; ch < sound->channels; ++ch) {
-				buffer[i * sound->channels + ch] = sample;
+   The first is fixed by never letting the buffer run dry. The second by the
+   attack and release ramp below, which fades each note in and out over a few
+   milliseconds. */
+
+#define tone_fade_ms 5.0f
+
+static void tone_start_next(alsa_stream *sound) {
+
+	if (sound->active.playing) {return;}
+
+	pthread_mutex_lock(&sound->lock);
+	if (sound->queue_tail == sound->queue_head) {
+		pthread_mutex_unlock(&sound->lock);
+		return;
+	}
+
+	tone_request req = sound->queue[sound->queue_head];
+	sound->queue_head = (sound->queue_head + 1) % tone_queue_length;
+	pthread_mutex_unlock(&sound->lock);
+
+	sound->active.playing     = true;
+	sound->active.frequency   = req.frequency;
+	sound->active.phase       = sound->last_phase;
+	sound->active.frames_left = req.frames;
+	sound->active.frames_total= req.frames;
+}
+
+/* Fill one buffer with silence, mixing in the current tone if there is one. */
+static void tone_render(alsa_stream *sound, int16 *buffer, int frames) {
+
+	tone_start_next(sound);
+
+	real32 phase_step_scale = (real32)(2.0 * M_PI) / (real32)sound->rate;
+	uint32 fade_frames = (uint32)((sound->rate * (uint32)tone_fade_ms) / 1000);
+	if (fade_frames == 0) {fade_frames = 1;}
+
+	for (int i = 0; i < frames; ++i) {
+		real32 sample = 0.0f;
+
+		if (sound->active.playing) {
+			real32 env = 1.0f;
+			uint32 played = sound->active.frames_total - sound->active.frames_left;
+
+			if (played < fade_frames)          {env = (real32)played / (real32)fade_frames;}
+			if (sound->active.frames_left < fade_frames) {
+				real32 r = (real32)sound->active.frames_left / (real32)fade_frames;
+				if (r < env) {env = r;}
+			}
+			if (env < 0.0f) {env = 0.0f;}
+
+			sample = (real32)sin(sound->active.phase) * amplitude * env;
+
+			sound->active.phase += sound->active.frequency * phase_step_scale;
+			if (sound->active.phase >= 2.0 * M_PI) {
+				sound->active.phase -= 2.0 * M_PI;
 			}
 
-			phase += phase_step;
-
-			if (phase >= 2.0 * M_PI) {
-				phase -= 2.0 * M_PI;
+			sound->active.frames_left--;
+			if (sound->active.frames_left == 0) {
+				sound->last_phase = sound->active.phase;
+				sound->active.playing = false;
 			}
 		}
 
-		snd_pcm_sframes_t written = snd_pcm_writei(sound->pcm, buffer, frames_to_write);
+		int16 out = (int16)sample;
+		for (int ch = 0; ch < sound->channels; ++ch) {
+			buffer[i * sound->channels + ch] = out;
+		}
+	}
+}
+
+/* The feeder thread. It never stops writing, so the buffer never runs dry. */
+static void *sound_feed_thread(void *arg) {
+
+	alsa_stream *sound = (alsa_stream *)arg;
+	int16 buffer[frames_per_buffer * sound->channels];
+
+	while (!sound->stop) {
+		tone_render(sound, buffer, frames_per_buffer);
+
+		snd_pcm_sframes_t written = snd_pcm_writei(sound->pcm, buffer, frames_per_buffer);
 		if (written < 0) {
 			written = snd_pcm_recover(sound->pcm, (int32)written, 0);
 			if (written < 0) {
-				fprintf(stderr, "audio write failed: %s\n", snd_strerror((int32)written));
-				return (int32)written;
+				/* unrecoverable: drop out rather than spin on a dead handle */
+				break;
 			}
-			continue;
 		}
-
-		frames_left -= (uint32)written;
 	}
 
-	sound->last_phase = phase;
+	return NULL;
+}
 
+static int sound_start_thread(alsa_stream *sound) {
+
+	sound->stop = false;
+
+	if (pthread_mutex_init(&sound->lock, NULL) != 0) {return -1;}
+
+	if (pthread_create(&sound->thread, NULL, sound_feed_thread, sound) != 0) {
+		pthread_mutex_destroy(&sound->lock);
+		return -1;
+	}
+
+	sound->thread_started = true;
+	return 0;
+}
+
+void shutdown_sound(alsa_stream *sound) {
+
+	if (!sound) {return;}
+
+	if (sound->thread_started) {
+		sound->stop = true;
+		pthread_join(sound->thread, NULL);
+		sound->thread_started = false;
+		pthread_mutex_destroy(&sound->lock);
+	}
+
+	if (sound->pcm) {
+		/* Do NOT snd_pcm_drain here. Drain blocks until the device has played
+		   everything queued, and through the PulseAudio plugin it blocked
+		   forever: the main thread sat in pa_threaded_mainloop_wait and the
+		   engine never exited on Escape.
+
+		   Closing without draining is fine. Whatever is still in the buffer
+		   plays out on its own as the device consumes it, so a short wait is
+		   all that is needed to avoid chopping a note off mid-tone. */
+		struct timespec tail;
+		tail.tv_sec  = 0;
+		tail.tv_nsec = 40000000;	/* 40ms */
+		nanosleep(&tail, NULL);
+
+		snd_pcm_close(sound->pcm);
+		sound->pcm = NULL;
+	}
+}
+
+/* Queue a tone and return immediately. The game thread must never block on
+   audio: this used to write every sample inline, so a note froze the frame
+   for as long as it took to push it out. */
+internal int32 play_sine_wave(alsa_stream *sound, real32 frequency, real32 seconds) {
+
+	if (!sound || !sound->pcm) {return -1;}
+
+	uint32 frames = (uint32)(seconds * (real32)sound->rate);
+	if (frames == 0) {return 0;}
+
+	pthread_mutex_lock(&sound->lock);
+
+	int next_tail = (sound->queue_tail + 1) % tone_queue_length;
+	if (next_tail == sound->queue_head) {
+		/* full: drop it rather than stall the game loop */
+		sound->queue_dropped++;
+		pthread_mutex_unlock(&sound->lock);
+		return 0;
+	}
+
+	sound->queue[sound->queue_tail].frequency = frequency;
+	sound->queue[sound->queue_tail].frames    = frames;
+	sound->queue_tail = next_tail;
+
+	pthread_mutex_unlock(&sound->lock);
 	return 0;
 }
 
@@ -1328,8 +1495,12 @@ int main(int argc, char **argv) {
 
 	bool sound_ok = false;
 	if (init_sound(&sound) == 0) {
-		startup_sound(&sound);
-		sound_ok = true;
+		if (sound_start_thread(&sound) == 0) {
+			startup_sound(&sound);
+			sound_ok = true;
+		} else {
+			fprintf(stderr, "audio: feeder thread failed to start\n");
+		}
 	} 
 
 	/* the destination XImage has to exist before anything can be rendered,
@@ -1704,6 +1875,10 @@ int main(int argc, char **argv) {
 	/* hand the cursor back before tearing the window down, or it stays
 	   pinned to the centre until the pointer leaves the screen */
 	mouse_release(&display_image);
+
+	/* stop the feeder before the PCM is closed underneath it, and let the
+	   tail of the last buffer play rather than cutting it off */
+	shutdown_sound(&sound);
 
 	if (vk.initialised) {
 		vk_shutdown(&vk);

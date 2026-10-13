@@ -30,13 +30,17 @@ static void walk(Display *d, Window w) {
 }
 
 static KeySym sym_of(const char *s) {
-	if (!strcmp(s, "Up"))    return XK_Up;
-	if (!strcmp(s, "Down"))  return XK_Down;
-	if (!strcmp(s, "Left"))  return XK_Left;
-	if (!strcmp(s, "Right")) return XK_Right;
-	if (!strcmp(s, "space")) return XK_space;
-	if (!strcmp(s, "shift")) return XK_Shift_L;
-	if (strlen(s) == 1)      return (KeySym)(unsigned char)s[0];
+	if (!strcmp(s, "Up"))     return XK_Up;
+	if (!strcmp(s, "Down"))   return XK_Down;
+	if (!strcmp(s, "Left"))   return XK_Left;
+	if (!strcmp(s, "Right"))  return XK_Right;
+	if (!strcmp(s, "space"))  return XK_space;
+	if (!strcmp(s, "shift"))  return XK_Shift_L;
+	if (!strcmp(s, "Escape")) return XK_Escape;
+	if (!strcmp(s, "F11"))    return XK_F11;
+	if (!strcmp(s, "F12"))    return XK_F12;
+	if (strlen(s) == 1)       return (KeySym)(unsigned char)s[0];
+	/* Anything else: X11 accepts a raw keysym value, so 0xFFxx still works. */
 	return (KeySym)strtol(s, NULL, 0);
 }
 
