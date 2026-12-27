@@ -71,9 +71,9 @@ int main(void) {
           fabsf(cx - g.player_x) < 0.01f && fabsf(cz - g.player_z) < 0.01f);
 
     printf("\nMARKER FOLLOWS THE CHARACTER\n");
-    in.is_down[key_right] = true;
+    in.is_down[key_d] = true;
     update_game(&g, &in, NULL, 1.0f);
-    in.is_down[key_right] = false;
+    in.is_down[key_d] = false;
     build_scene(&g);
     marker_centroid(&g, &cx, &cz);
     check("after walking, the marker moved with the character",

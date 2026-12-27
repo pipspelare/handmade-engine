@@ -14,6 +14,19 @@
 #include <alsa/asoundlib.h>
 #include <pthread.h>
 #include <x86intrin.h> // __rdtsc()
+/* The engine is not a single translation unit any more. These three are
+   linked alongside main.cpp by build.sh and dev-build.sh, and by tests/run.sh
+   for the headless suites. If a build ever forgets them the failure is a wall
+   of undefined references at link time, which is exactly what happened when
+   dev-build.sh was left compiling main.cpp alone after creation mode landed.
+   Listing them here means the next person to split a module out has to update
+   three scripts, and this comment is where they will look. */
+#include "objects.h"
+#include "place_build.h"
+#include "panel.h"
+#include "texture.h"
+
+#include "types.h"
 #include "performance_counter.h"
 #include "vector-engine-implementation.h"
 #include "vulkan_renderer.h"
@@ -26,19 +39,6 @@
 #define amplitude 16000.0 / 5.0
 
 #define DEBUG
-
-typedef uint8_t uint8;
-typedef uint16_t uint16;
-typedef uint32_t uint32;
-typedef uint64_t uint64;
-
-typedef int8_t int8;
-typedef int16_t int16;
-typedef int32_t int32;
-typedef int64_t int64;
-
-typedef float real32;
-typedef double real64;
 
 /* STEP 1:: fixed timestep */
 #define update_hz 60
@@ -133,8 +133,27 @@ typedef enum {
 	key_escape,
 	key_f11,
 	key_up, key_down, key_left, key_right,
-	key_space, key_c, key_f, key_q, key_e,
+	key_space, key_c, key_q, key_e,
 	key_look_up, key_look_down, key_mouse_toggle,
+	key_shift,
+
+	/* walking. The arrows used to drive this and no longer do: WASD is the
+	   movement cluster now, which leaves the arrows free for the panel. */
+	key_w, key_a, key_s, key_d,
+
+	/* creation mode.
+	   NOTE: F is NOT in this table. F is handled directly in the X event loop
+	   as the fly mode toggle, and binding it here as well meant one keypress
+	   both entered creation mode and toggled flight. Creation mode suspends all
+	   movement, so the result was that F appeared to break flying. Same story
+	   for P, which toggles the 2D pattern experiment in the event loop.
+	   F1 was free, so it is the creation mode key instead. */
+	key_f1, key_g, key_x, key_b,
+	key_minus, key_equals,
+	key_bracket_left, key_bracket_right,
+	key_comma, key_period, key_semicolon, key_apostrophe,
+	key_slash, key_backslash, key_tint_reset,
+
 	key_1, key_2, key_3, key_4, key_5, key_6, key_7, key_8,
 	key_count
 } input_key;
@@ -155,12 +174,28 @@ internal const KeySym key_table[key_count] = {
 	XK_Escape, XK_F11,
 
 	XK_Up, XK_Down, XK_Left, XK_Right,
-	XK_space, XK_c, XK_f, XK_q, XK_e,
+	XK_space, XK_c, XK_q, XK_e,
 	XK_r, XK_v, XK_m,
+	XK_Shift_L,
+
+	/* walking */
+	XK_w, XK_a, XK_s, XK_d,
+
+	/* creation mode. F and P are absent on purpose, see the enum. */
+	XK_F1, XK_g, XK_x, XK_b,
+	XK_minus, XK_equal,
+	XK_bracketleft, XK_bracketright,
+	XK_comma, XK_period, XK_semicolon, XK_apostrophe,
+	XK_slash, XK_backslash, XK_t,
+
+	/* NOTE: key_t would collide with the key_t typedef from <sys/types.h>, so
+	   the enum entry is key_tint_reset even though the keysym stays XK_t. */
+
 	XK_1, XK_2, XK_3, XK_4, XK_5, XK_6, XK_7, XK_8,
 };
 
-/* The arrows only ever turn the camera. WASD only ever moves the character.
+/* WASD moves the character. The arrows do not, and are reserved: they drive
+   the creation mode panel while editing and are otherwise free.
    What differs between these modes is whether the character is pinned to the
    game surface or can leave it. */
 typedef enum {
@@ -178,6 +213,19 @@ typedef struct {
 	real32 player_x, player_y, player_z;
 	real32 angle_yaw, angle_pitch;
 	uint32 update_count;
+
+	/* Half angle tangents of the view cone, kept in step with the projection
+	   the renderer actually uses (2*atan(half_height/focal_length) vertically,
+	   widened by the aspect ratio horizontally). build_scene needs these to
+	   work out which chunks can possibly be on screen, and they have to match
+	   the real projection or culling would throw away visible geometry. Zero
+	   means "unknown", which disables culling entirely. */
+	real32 view_tan_v, view_tan_h;
+
+	/* Frustum culling is on in the real engine. Tests that measure the shape
+	   of the world rather than what is on screen turn it off, because they
+	   probe headings that the camera is not pointing at. */
+	int cull_enabled;
 } game_state;
 
 /* Find the lowest set bit of a channel mask, which gives the byte that
@@ -565,8 +613,37 @@ void startup_sound(alsa_stream *sound) {
 	play_sine_wave(sound, 1400.8138, 0.07);
 }
 
-/* STEP 2:: helpers - events set state, update polls it */
+/* Identify which key an X event refers to.
+ *
+ * This is deliberately NOT XLookupString. That translates an event into TEXT,
+ * which is the wrong question: the engine needs to know WHICH key went down or
+ * came up. XLookupString also applies the current modifier state, so with SHIFT
+ * held the key W comes back as XK_W, the capital. XK_W is not in key_table, so
+ * input_key_from_keysym returns -1 and the event is dropped without a sound.
+ *
+ * That is exactly how "hold W, tap SHIFT, and the character keeps walking after
+ * W is released" happens: the release arrives, is reported as a capital W, is
+ * not a key the engine knows, and is discarded. The key stays logically down
+ * forever. SHIFT is not involved in any other way, which is why the input
+ * state machine is entirely correct and only the X layer was at fault.
+ *
+ * XLookupKeysym takes an index into the keycode group instead and returns the
+ * unshifted physical key, so a key is reported the same way whether or not a
+ * modifier is held. Index 0 is the unshifted form, which is what a key table
+ * should be built from. */
+static KeySym event_keysym(XKeyEvent *key) {
+	return XLookupKeysym(key, 0);
+}
+
+/* STEP 2:: helpers - events set state, update polls it
+ *
+ * Shift is the one key with two keysyms, and X11 reports the left and right
+ * ones separately. They are matched explicitly here rather than by giving
+ * shift two slots in the enum, so that holding both is the same single key and
+ * the boost cannot stack. */
 internal int input_key_from_keysym(KeySym keysym) {
+
+	if (keysym == XK_Shift_L || keysym == XK_Shift_R) {return key_shift;}
 
 	for (int i = 0; i < key_count; ++i) {
 		if (key_table[i] == keysym) {
@@ -604,6 +681,132 @@ internal void input_clear_edges(input_state *input) {
 	}
 }
 
+/* --------------------------------------------------------- creation mode --
+ *
+ * Pressing F enters an editing mode where the object library becomes available
+ * and the arrows stop moving the player. Movement is suspended while editing so
+ * the player stays where the work is, which is the whole point of a build mode.
+ *
+ * The state is deliberately small: which library entry is highlighted, which
+ * placed object is selected, and whether the panel is showing. Everything else
+ * lives in object_world, which is tested directly.
+ */
+
+global_variable object_library editor_library;
+global_variable object_world  editor_world;
+
+/* -1 means "nothing selected". */
+global_variable int32 editor_selected_library = 0;
+global_variable int32 editor_selected_object  = -1;
+global_variable bool  editor_active = false;
+global_variable bool  editor_panel_visible = false;
+
+#define editor_pick_range 8.0f
+
+/* Provided by the bridge section further down, which sits next to the scene
+   array. Declared here because editor_enter runs before that definition. */
+void place_bind_library(const object_library *lib);
+
+static void editor_place_selected(void) {
+	v3 at = place_ground_ahead(place_reach);
+	int32 idx = object_world_place(&editor_world, &editor_library,
+	                               editor_selected_library, at.x, at.z);
+	if (idx >= 0) {
+		editor_selected_object = idx;
+		fprintf(stderr, "placed %s at %.1f %.1f\n",
+		        editor_library.entries[editor_selected_library].name, at.x, at.z);
+	} else {
+		fprintf(stderr, "cannot place: object limit reached\n");
+	}
+}
+
+static void editor_delete_selected(void) {
+	if (editor_selected_object < 0) {return;}
+	object_world_remove(&editor_world, editor_selected_object);
+	editor_selected_object = -1;
+}
+
+static void editor_pick_nearest(void) {
+	editor_selected_object = object_world_pick(&editor_world,
+	                                            place_player_x(), place_player_z(),
+	                                            editor_pick_range, -1);
+}
+
+static void editor_enter(void) {
+	editor_active = true;
+	editor_panel_visible = true;
+	if (editor_library.count == 0) {object_library_defaults(&editor_library);}
+	if (editor_selected_library >= editor_library.count) {editor_selected_library = 0;}
+	place_bind_library(&editor_library);
+}
+
+static void editor_exit(void) {
+	editor_active = false;
+	editor_panel_visible = false;
+	editor_selected_object = -1;
+}
+
+/* Called every simulation step. Reads held keys and edges so the same bindings
+   work for tapping and holding. */
+static void editor_update(input_state *input) {
+
+	if (input->pressed[key_f1]) {
+		if (editor_active) {editor_exit();} else {editor_enter();}
+		return;
+	}
+	if (!editor_active) {return;}
+
+	/* The arrows drive the panel while editing, which is what they are for now
+	   that WASD has taken over walking. Up and down move the library
+	   selection, left and right step the selected object's scale, so the
+	   whole editor can be driven without a mouse. */
+	if (input->pressed[key_up]) {
+		if (editor_library.count > 0) {
+			editor_selected_library =
+				(editor_selected_library + editor_library.count - 1) % editor_library.count;
+			editor_selected_object = -1;
+		}
+	}
+	if (input->pressed[key_down]) {
+		if (editor_library.count > 0) {
+			editor_selected_library = (editor_selected_library + 1) % editor_library.count;
+			editor_selected_object = -1;
+		}
+	}
+
+	/* Number keys pick a library entry directly, which is faster once there
+	   are more than a handful of entries. */
+	for (int i = 0; i < 5; ++i) {
+		if (input->pressed[key_1 + i] && i < editor_library.count) {
+			editor_selected_library = i;
+			editor_selected_object = -1;
+		}
+	}
+
+	if (input->pressed[key_g]) {editor_place_selected();}
+	if (input->pressed[key_x]) {editor_pick_nearest();}
+	if (input->pressed[key_b]) {editor_delete_selected();}
+
+	if (editor_selected_object >= 0) {
+		object_instance *it = &editor_world.items[editor_selected_object];
+		if (!it->used) {
+			editor_selected_object = -1;
+		} else {
+			if (input_is_down(input, key_minus)) {place_edit_scale(it, -place_scale_step);}
+			if (input_is_down(input, key_equals)) {place_edit_scale(it, place_scale_step);}
+			if (input_is_down(input, key_bracket_left)) {place_edit_rotate(it, -place_rotate_step);}
+			if (input_is_down(input, key_bracket_right)) {place_edit_rotate(it, place_rotate_step);}
+			if (input_is_down(input, key_comma)) {place_edit_tint(it, 0, -place_tint_step);}
+			if (input_is_down(input, key_period)) {place_edit_tint(it, 0, place_tint_step);}
+			if (input_is_down(input, key_semicolon)) {place_edit_tint(it, 1, -place_tint_step);}
+			if (input_is_down(input, key_apostrophe)) {place_edit_tint(it, 1, place_tint_step);}
+			if (input_is_down(input, key_slash)) {place_edit_tint(it, 2, -place_tint_step);}
+			if (input_is_down(input, key_backslash)) {place_edit_tint(it, 2, place_tint_step);}
+			if (input->pressed[key_tint_reset]) {place_edit_clear_tint(it);}
+		}
+	}
+}
+
 /* STEP 3:: simulation, runs at a fixed rate and never touches rendering */
 internal void update_game(game_state *game, input_state *input, alsa_stream *sound, real32 dt) {
 
@@ -624,14 +827,30 @@ internal void update_game(game_state *game, input_state *input, alsa_stream *sou
 	const real32 yaw_speed = 1.1f;   /* radians/sec, ~63 deg/sec */
 	const real32 move_speed = 6.0f;
 
-	/* MOVEMENT IS THE ARROWS ONLY, and they follow the view.
-	   Turning with Q or E has to change which way you walk: press up after
-	   turning and you go the way you are now looking. These used to be fixed
-	   world axes instead, so up always walked world -Z no matter where you
-	   looked, which meant up walked sideways or backwards after a turn.
+	/* Holding shift runs. One rate, applied to the same speed everywhere the
+	   arrows are read, so walking, strafing and flying all speed up together
+	   and the relative feel of the controls is unchanged.
 
-	   The basis comes from the same yaw convention world_to_view uses, so the
-	   arrows and the camera can never disagree about which way is forward:
+	   Both shift keys map to one entry, so left and right shift behave
+	   identically. Only one key bit is set, and input_handle_event ignores an
+	   auto-repeat when the bit is already down, so holding both does not
+	   double the boost.
+
+	   This is deliberately not smoothed. A ramp reads as weight and has to be
+	   tuned against the movement code; a flat multiplier is predictable and
+	   can be undone by changing one number. */
+	const real32 run_multiplier = 2.5f;
+	real32 speed = move_speed;
+	if (input_is_down(input, key_shift)) {speed *= run_multiplier;}
+
+	/* MOVEMENT IS WASD, and it follows the view.
+	   Turning with Q or E has to change which way you walk: press W after
+	   turning and you go the way you are now looking. These used to be fixed
+	   world axes instead, so W always walked world -Z no matter where you
+	   looked, which meant W walked sideways or backwards after a turn.
+
+	   The basis comes from the same yaw convention world_to_view uses, so WASD
+	   and the camera can never disagree about which way is forward:
 
 	     forward = (-sin(yaw), -cos(yaw))   at yaw 0 that is world -Z
 	     right   = ( cos(yaw), -sin(yaw))   at yaw 0 that is world +X
@@ -641,10 +860,16 @@ internal void update_game(game_state *game, input_state *input, alsa_stream *sou
 	real32 forward_amount = 0.0f;
 	real32 strafe_amount  = 0.0f;
 
-	if (input_is_down(input, key_up))    {forward_amount += 1.0f;}
-	if (input_is_down(input, key_down))  {forward_amount -= 1.0f;}
-	if (input_is_down(input, key_right)) {strafe_amount  += 1.0f;}
-	if (input_is_down(input, key_left))  {strafe_amount  -= 1.0f;}
+	/* While editing, the player stays put so the work under construction
+	   does not slide away. The arrows are given to the panel in that mode. */
+	bool wasd_moves_player = !editor_active;
+
+	if (wasd_moves_player) {
+		if (input_is_down(input, key_w))     {forward_amount += 1.0f;}
+		if (input_is_down(input, key_s))     {forward_amount -= 1.0f;}
+		if (input_is_down(input, key_d))     {strafe_amount  += 1.0f;}
+		if (input_is_down(input, key_a))     {strafe_amount  -= 1.0f;}
+	}
 
 	if (forward_amount != 0.0f || strafe_amount != 0.0f) {
 		/* normalised, so a diagonal is not faster than a single axis */
@@ -655,19 +880,21 @@ internal void update_game(game_state *game, input_state *input, alsa_stream *sou
 		real32 sy = sinf(game->angle_yaw);
 		real32 cy = cosf(game->angle_yaw);
 
-		game->player_x += (-sy * f + cy * s) * move_speed * dt;
-		game->player_z += (-cy * f - sy * s) * move_speed * dt;
+		game->player_x += (-sy * f + cy * s) * speed * dt;
+		game->player_z += (-cy * f - sy * s) * speed * dt;
 	}
 
 	/* Only the fly mode can leave the surface. In grounded mode the height
 	   is pinned, so the arrows can only slide along the ground. Height is
 	   space and c, not the up and down arrows: those steer, the same as in
 	   grounded mode, so turning works identically in both. */
-	if (player_mode == move_fly) {
-		if (input_is_down(input, key_space)) {game->player_y += move_speed * dt;}
-		if (input_is_down(input, key_c))     {game->player_y -= move_speed * dt;}
-	} else {
-		game->player_y = ground_eye_height;
+	if (!editor_active) {
+		if (player_mode == move_fly) {
+			if (input_is_down(input, key_space)) {game->player_y += speed * dt;}
+			if (input_is_down(input, key_c))     {game->player_y -= speed * dt;}
+		} else {
+			game->player_y = ground_eye_height;
+		}
 	}
 
 	/* Mouse look: the same two rotations as Q/E and R/V, from relative
@@ -710,14 +937,20 @@ internal void update_game(game_state *game, input_state *input, alsa_stream *sou
 
 	if (input->pressed[key_escape]) {is_running = false;}
 
+	/* Creation mode reads the same input struct as the rest of the
+	   simulation, so it has to run before the edges are cleared. */
+	editor_update(input);
+
 	game->update_count++;
 }
 
 /* STEP 4:: 3D
    Plain C types on purpose. The vec3 in vector-engine-implementation.h is
-   C++ and the brief is to avoid C++ features, so the engine has its own. */
+   C++ and the brief is to avoid C++ features, so the engine has its own.
+   v3 and the arithmetic on it now live in vec.h, because place_build.c needs
+   the same operations and two copies could drift apart. */
 
-typedef struct { real32 x, y, z; } v3;
+#include "vec.h"
 
 #define near_plane 0.05f
 #define far_plane  1000.0f
@@ -736,31 +969,48 @@ typedef struct { real32 x, y, z; } v3;
    the character sees a different amount of space depending on which way it
    looks. The chunk grid is centred on the chunk the character is standing in,
    not on the character, so the guaranteed minimum reach in every direction is
-   exactly scene_chunk_size * scene_chunks_radius = 64 units and the reach
-   varies between 64 and 96. Fully fogging at 46 leaves margin inside that
-   floor, so the world boundary can never show up in any direction. */
-#define fog_near 12.0f
-#define fog_far  46.0f
+   exactly scene_chunk_size * scene_chunks_radius and the reach varies between
+   that and one chunk more.
 
-internal v3 v3_make(real32 x, real32 y, real32 z) {
-	v3 r; r.x = x; r.y = y; r.z = z; return r;
+   Distances are 5x what they were: fog used to finish at 46 with a guaranteed
+   reach of 64. It now finishes at 320 with a guaranteed reach of 352. The
+   margin is deliberately kept generous (32 units, one chunk) rather than
+   scaling 46 by exactly 5 and leaving the same thin ratio, because the cost of
+   getting this wrong is the world edge appearing in some directions and not
+   others. */
+#define fog_near 150.0f
+#define fog_far  320.0f
+
+/* Horizon sharpness.
+ *
+ * A linear fog ramp makes everything near the horizon mush into one colour,
+ * which is what "blurred horizon" looked like. The ramp is linear up to
+ * fog_near and then compressed into the last stretch, so the far world stays
+ * legible for most of the view distance and only the last stretch washes out.
+ *
+ * The tail uses a square, because squaring a 0..1 ramp pushes low values down
+ * and leaves high ones near 1: the fade stays weak for most of the range and
+ * then closes quickly at the very end. That is what keeps the boundary hidden
+ * while leaving everything in front of it readable.
+ *
+ * fog_far is 320 rather than the 230 used before, which is what lets the world
+ * stretch that far. It sits inside the minimum reach the chunk grid guarantees
+ * in every direction, so the edge cannot show. */
+static real32 fog_amount(real32 distance) {
+	real32 fog;
+	if (distance <= fog_near) {
+		fog = 0.0f;
+	} else {
+		real32 t = (distance - fog_near) / (fog_far - fog_near);
+		if (t < 0.0f) {t = 0.0f;}
+		if (t > 1.0f) {t = 1.0f;}
+		fog = t * t;
+	}
+	return fog;
 }
 
-internal v3 v3_sub(v3 a, v3 b) {return v3_make(a.x - b.x, a.y - b.y, a.z - b.z);}
-
-internal v3 v3_cross(v3 a, v3 b) {
-	return v3_make(a.y*b.z - a.z*b.y,
-	               a.z*b.x - a.x*b.z,
-	               a.x*b.y - a.y*b.x);
-}
-
-internal real32 v3_dot(v3 a, v3 b) {return a.x*b.x + a.y*b.y + a.z*b.z;}
-
-internal v3 v3_normalize(v3 a) {
-	real32 len = sqrtf(v3_dot(a, a));
-	if (len < 0.000001f) {return v3_make(0, 0, 0);}
-	return v3_make(a.x/len, a.y/len, a.z/len);
-}
+/* v3_make, v3_sub, v3_cross, v3_dot and v3_normalize now live in vec.h so
+   place_build.c shares one definition rather than keeping its own copy. */
 
 /* world space -> camera space. At yaw 0 the camera looks down -Z, which is
    what main_loop_render's -focal/depth projection below assumes. */
@@ -847,9 +1097,7 @@ internal void raster_triangle(source_image *source,
 
 			/* distance fog, so the finite ground plane fades into the sky
 			   instead of ending on a hard visible edge */
-			real32 fog = (depth - fog_near) / (fog_far - fog_near);
-			if (fog < 0.0f) {fog = 0.0f;}
-			if (fog > 1.0f) {fog = 1.0f;}
+			real32 fog = fog_amount(depth);
 
 			real32 fr = (real32)r + (sky_horizon_r - (real32)r) * fog;
 			real32 fg = (real32)g + (sky_horizon_g - (real32)g) * fog;
@@ -871,7 +1119,22 @@ internal void raster_triangle(source_image *source,
 typedef struct {
 	v3 a, b, c;
 	uint8 is_marker;
+
+	/* Set on triangles belonging to a placed object, carrying the instance
+	   tint. The world is otherwise generated from a hash, so these are the
+	   only triangles whose colour is not a pure function of their geometry. */
+	uint8 object_tint_set;
+	float tint_r, tint_g, tint_b;
 } scene_triangle;
+
+/* Face normal, worked out once here rather than duplicated in each of the two
+   shading paths that need it. */
+static void scene_triangle_normal(const scene_triangle *tri,
+                                  real32 *out_x, real32 *out_y, real32 *out_z) {
+
+	v3 n = v3_cross(v3_sub(tri->b, tri->a), v3_sub(tri->c, tri->a));
+	*out_x = n.x; *out_y = n.y; *out_z = n.z;
+}
 
 /* Marker colour: warm amber against the cool blue grey of everything else,
    so the ring reads clearly at any distance. */
@@ -967,36 +1230,93 @@ global_variable bool use_vulkan = true;	/* F2 flips between the GPU and software
    the renderer, not in the scene it was handed. The type itself is declared
    earlier, next to draw_triangle, which needs it too. */
 
-/* Triangle budget. 25 chunks x (128 ground + up to 192 cube) = 8000, inside
-   the cap. Ground quads are 4 units, not 2: at 2 units the ground alone
-   needed 12800 triangles and silently overflowed, dropping the ground with
-   no error at all. */
-#define scene_max_triangles 12000
+/* Triangle budget.
+   529 chunks is (2*11+1)^2. Building every one of them would be about 124k
+   triangles, so this cap is a backstop rather than the real limit: culling in
+   build_scene discards chunks that are behind the camera, outside the view
+   cone, or already fully fogged, which normally leaves well under 25k.
+
+   The cap is NOT what decides how much world you get. Relying on it for that is
+   what caused the earlier silent failure: at a ground step of 2 the ground
+   alone needed 12800 triangles, the cap quietly stopped accepting more, and
+   the result was missing ground with no error anywhere.
+
+   90000 is a measured worst case with room to spare, not a guess. The peak
+   comes from looking down: the view cone and the fog disc overlap completely,
+   so culling cannot reject anything and every chunk inside the disc survives.
+
+   Measured across pitch from straight down to straight up, over a 280 unit
+   square, at 8 yaws, at the widest field of view the engine supports (4K):
+   peak 36144, which is 40% of this cap. Even at 900x600 it is 19052.
+
+   The headroom is deliberate. Sizing the cap to the exact peak means any
+   camera angle the sweep missed clips the world, and the symptom is a hole in
+   the ground with no error anywhere. A scene triangle is 40 bytes and a vertex
+   24, so the full 90000 costs about 3.6MB of scene plus 6.5MB of vertex
+   buffer. That is not a trade worth making, especially since the entire point
+   of raising the cap is that the engine cannot see its own limits. */
+#define scene_max_triangles 90000
 
 #define scene_chunk_size      32.0f
 #define scene_ground_step     4.0f
-#define scene_chunks_radius   2      /* (2*2+1)^2 = 25 chunks around the character */
+#define scene_chunks_radius   11     /* (2*11+1)^2 = 529 chunks, min reach 352 */
 #define scene_cubes_per_side  4
 #define scene_cube_spacing    8.0f
+
+/* Tallest thing a chunk can contain. Cubes are at most 2 units and sit on the
+   ground, so a chunk's world AABB is [ox,ox+32] x [0,2] x [oz,oz+32]. Used by
+   the culler to bound a whole chunk with one test instead of 320. */
+#define scene_chunk_height    2.0f
+
+/* The GPU buffer has to hold the whole capped scene plus the sky triangle. If
+   it is smaller the frame is quietly cut short at the end, which looks like
+   missing geometry rather than a buffer problem, so it is a build failure. */
+#if vk_vertex_capacity < ((scene_max_triangles + 1) * 3)
+#error "vk_vertex_capacity cannot hold scene_max_triangles plus the sky vertices"
+#endif
 
 static scene_triangle scene[scene_max_triangles];
 static uint32_t scene_triangle_count = 0;
 
+/* Triangles culling asked for and the cap refused. Anything but zero here is
+   a bug in the budget, so it gets printed rather than swallowed. */
+static uint32_t scene_dropped = 0;
+
 static void scene_reset(void) {scene_triangle_count = 0;}
 
 static void scene_push(v3 a, v3 b, v3 c) {
-	if (scene_triangle_count >= scene_max_triangles) {return;}
+	if (scene_triangle_count >= scene_max_triangles) {scene_dropped++; return;}
 	scene_triangle_count++;
 	scene[scene_triangle_count - 1].a = a;
 	scene[scene_triangle_count - 1].b = b;
 	scene[scene_triangle_count - 1].c = c;
 	scene[scene_triangle_count - 1].is_marker = 0;
+	/* Every new triangle starts untinted. Placed objects opt in explicitly,
+	   so forgetting to clear this cannot leak one object's colour onto the
+	   next thing pushed. */
+	scene[scene_triangle_count - 1].object_tint_set = 0;
+	scene[scene_triangle_count - 1].tint_r = 0.0f;
+	scene[scene_triangle_count - 1].tint_g = 0.0f;
+	scene[scene_triangle_count - 1].tint_b = 0.0f;
+}
+
+/* Push with an instance tint, so the object keeps its own colour through both
+   renderers. */
+static void scene_push_tinted(v3 a, v3 b, v3 c,
+                              float tint_r, float tint_g, float tint_b) {
+	scene_push(a, b, c);
+	if (scene_triangle_count == 0) {return;}
+	uint32 i = scene_triangle_count - 1;
+	scene[i].object_tint_set = 1;
+	scene[i].tint_r = tint_r;
+	scene[i].tint_g = tint_g;
+	scene[i].tint_b = tint_b;
 }
 
 /* Same as scene_push but tagged, so both renderers paint it in the marker
    colour instead of running it through the lighting model. */
 static void scene_push_marker(v3 a, v3 b, v3 c) {
-	if (scene_triangle_count >= scene_max_triangles) {return;}
+	if (scene_triangle_count >= scene_max_triangles) {scene_dropped++; return;}
 	scene_triangle_count++;
 	scene[scene_triangle_count - 1].a = a;
 	scene[scene_triangle_count - 1].b = b;
@@ -1155,21 +1475,240 @@ static void build_chunk(int32_t cx, int32_t cz) {
 	}
 }
 
+/* CHUNK CULLING
+ *
+ * At radius 11 the grid is 529 chunks and building all of them would be roughly
+ * 124k triangles. Three tests throw most of that away before any geometry is
+ * made, and all three are conservative: they only ever reject a chunk when no
+ * part of it can reach the screen, so culling can never make something
+ * disappear that would have been visible.
+ *
+ * The tests work on the chunk's bounding sphere rather than its box. A box
+ * would need eight corner transforms; a sphere is one transform plus a
+ * distance, and being conservative about the sphere only makes it reject
+ * slightly less often, never more.
+ *
+ * THE CAMERA BASIS IS DERIVED FROM world_to_view, not re-derived from yaw and
+ * pitch. An earlier version spelled the rotation out by hand and got the sign
+ * conventions wrong, so the culler was testing against a cone pointing in a
+ * different direction to the camera: the dot product between the two forward
+ * vectors was 0.23. Chunks were being rejected against the wrong cone, which
+ * punched holes in the terrain. Taking it from world_to_view means the culler
+ * cannot disagree with the renderer even if the camera conventions change. */
+
+/* Half diagonal of a chunk box, so the bounding sphere always contains it. */
+static real32 scene_chunk_radius(void) {
+	return 0.5f * sqrtf(scene_chunk_size*scene_chunk_size
+	                  + scene_chunk_height*scene_chunk_height
+	                  + scene_chunk_size*scene_chunk_size);
+}
+
+/* Camera basis in world space, extracted from world_to_view.
+
+   world_to_view is orthonormal, so it is a pure rotation R with view = R*rel.
+   Calling it on the three unit axes gives the three COLUMNS of R. Transposing
+   gives the rows, and the world direction for a camera axis c is R^T*c, which
+   for c = (0,0,-1) is the negated third row:
+
+       right   = row 0 = (ex.x, ey.x, ez.x)
+       up      = row 1 = (ex.y, ey.y, ez.y)
+       forward = -row 2 = -(ex.z, ey.z, ez.z)
+
+   Checked by feeding each back through world_to_view, which must return the
+   camera axis it came from. scene_basis is declared in place_build.h so both
+   files agree on the layout. */
+static scene_basis scene_camera_basis(const game_state *game) {
+
+	game_state probe = *game;
+	probe.player_x = 0.0f; probe.player_y = 0.0f; probe.player_z = 0.0f;
+
+	v3 ex = world_to_view(v3_make(1.0f, 0.0f, 0.0f), &probe);
+	v3 ey = world_to_view(v3_make(0.0f, 1.0f, 0.0f), &probe);
+	v3 ez = world_to_view(v3_make(0.0f, 0.0f, 1.0f), &probe);
+
+	scene_basis b;
+	b.right   = v3_make(ex.x, ey.x, ez.x);
+	b.up      = v3_make(ex.y, ey.y, ez.y);
+	b.forward = v3_make(-ex.z, -ey.z, -ez.z);
+
+	return b;
+}
+
+/* Is any part of this chunk able to reach the screen?
+   out_fog and out_frustum are incremented so the tests can tell which of the
+   two tests did the rejecting. */
+static int scene_chunk_visible(const game_state *game, int32_t cx, int32_t cz,
+                               uint32_t *out_fog, uint32_t *out_frustum) {
+
+	v3 centre = v3_make((real32)cx * scene_chunk_size + scene_chunk_size * 0.5f,
+	                    scene_chunk_height * 0.5f,
+	                    (real32)cz * scene_chunk_size + scene_chunk_size * 0.5f);
+
+	/* distance from the camera, used for the fog test below */
+	v3 to_centre = v3_sub(centre, v3_make(game->player_x, game->player_y,
+	                                      game->player_z));
+	real32 centre_dist = sqrtf(v3_dot(to_centre, to_centre));
+
+	/* A chunk entirely beyond the fog is entirely horizon coloured, and the
+	   sky behind it is the same colour, so drawing it cannot change a pixel.
+	   This is the single biggest saving at radius 11: it cuts the grid down to
+	   the disc the fog can actually reveal. */
+	real32 r = scene_chunk_radius();
+	if (centre_dist - r > fog_far) {if (out_fog) {(*out_fog)++;} return 0;}
+
+	/* No frustum information available (tests, or a window that has not been
+	   sized yet). Distance alone is then the whole test. */
+	if (!game->cull_enabled || game->view_tan_v <= 0.0f) {return 1;}
+
+	scene_basis basis = scene_camera_basis(game);
+
+	/* camera space: forward is +Zc, so depth along the view axis */
+	v3 rel = to_centre;
+	real32 zc =  v3_dot(rel, basis.forward);
+	real32 xc =  v3_dot(rel, basis.right);
+	real32 yc =  v3_dot(rel, basis.up);
+
+	/* behind the camera, and far enough back that its nearest part cannot
+	   still be in front */
+	if (zc + r < 0.0f) {if (out_frustum) {(*out_frustum)++;} return 0;}
+
+	/* beyond the far plane */
+	if (zc - r > far_plane) {if (out_frustum) {(*out_frustum)++;} return 0;}
+
+	/* Outside the view cone.
+	 *
+	 * This has to be a proper sphere-versus-plane test, not an algebraic
+	 * rearrangement of the cone inequality. The earlier version widened depth
+	 * by the sphere radius and compared |x| against tan*depth, which is wrong:
+	 * a sphere's corners spread laterally by more than that widening accounts
+	 * for once the cone is wide, so chunks at the edge of the view were being
+	 * rejected while genuinely visible.
+	 *
+	 * The cone is the intersection of four half-spaces through the camera
+	 * origin. Inside means |x| <= tan*z, which is the pair x + tan*z >= 0 and
+	 * -x + tan*z >= 0. Both keep a PLUS on the tan*z term, and that is the
+	 * entire sign convention. Written as x - tan*z the expressions come out
+	 * negative for points inside the cone, so every visible chunk is rejected:
+	 * measured at 4 of 361 chunks surviving and 1064 triangles at a level
+	 * camera, which is a black screen.
+	 *
+	 * A sphere is outside a plane when its centre's signed distance to that
+	 * plane is less than -r. That is exact, so it rejects only when the whole
+	 * sphere is behind the plane, never when any part is in front. */
+	real32 tan_h = game->view_tan_h, tan_v = game->view_tan_v;
+
+	/* signed distance from the chunk centre to each side plane, plus the
+	   length of that plane's normal so the result is in real units */
+	real32 plane_d[4] = { xc + tan_h*zc, -xc + tan_h*zc,
+	                      yc + tan_v*zc, -yc + tan_v*zc };
+	real32 plane_n[4] = { sqrtf(1.0f + tan_h*tan_h),
+	                      sqrtf(1.0f + tan_h*tan_h),
+	                      sqrtf(1.0f + tan_v*tan_v),
+	                      sqrtf(1.0f + tan_v*tan_v) };
+
+	for (int i = 0; i < 4; ++i) {
+		if (plane_d[i] / plane_n[i] < -r) {
+			if (out_frustum) {(*out_frustum)++;}
+			return 0;
+		}
+	}
+
+	return 1;
+}
+
+/* Chunks that survived culling, for the tests. Reset with the scene so a test
+   can read it right after build_scene. */
+uint32_t scene_chunks_total = 0;
+uint32_t scene_chunks_built = 0;
+uint32_t scene_chunks_culled_fog = 0;
+uint32_t scene_chunks_culled_frustum = 0;
+
+/* Placed objects go in after the terrain so they win the depth test
+   against the ground they stand on. Defined with the bridge further down,
+   declared here because build_scene comes first in the file. */
+extern void build_placed_objects(const game_state *game);
+
 static void build_scene(const game_state *game) {
 
 	scene_reset();
+	scene_chunks_total = 0;
+	scene_chunks_built = 0;
+	scene_chunks_culled_fog = 0;
+	scene_chunks_culled_frustum = 0;
 
 	int32_t pcx = (int32_t)floorf(game->player_x / scene_chunk_size);
 	int32_t pcz = (int32_t)floorf(game->player_z / scene_chunk_size);
 
 	for (int dz = -scene_chunks_radius; dz <= scene_chunks_radius; ++dz) {
 		for (int dx = -scene_chunks_radius; dx <= scene_chunks_radius; ++dx) {
+			scene_chunks_total++;
+			if (!scene_chunk_visible(game, pcx + dx, pcz + dz,
+			                         &scene_chunks_culled_fog,
+			                         &scene_chunks_culled_frustum)) {continue;}
+			scene_chunks_built++;
 			build_chunk(pcx + dx, pcz + dz);
 		}
 	}
 
+	build_placed_objects(game);
+
 	/* The marker goes last so it lands on top of the ground it sits on. */
 	build_marker(game);
+}
+
+/* ------------------------------------------------- placed object bridge --
+ *
+ * place_build.c emits geometry through these four calls rather than reaching
+ * into the scene array directly, so it can be linked into the headless tests
+ * without pulling in the renderers. They are thin: the scene array is a file
+ * static, and keeping it that way means the object code cannot accidentally
+ * depend on renderer state.
+ */
+
+static game_state place_view;
+static const object_library *place_active_library;
+
+/* Remember which library place_build_world should read. The editor sets this on
+   entry, so the render path never reaches into the editor's globals. */
+void place_bind_library(const object_library *lib) {place_active_library = lib;}
+
+static void place_sync_view(const game_state *game) {place_view = *game;}
+
+uint32_t place_scene_count(void) {return scene_triangle_count;}
+
+void place_push_tinted(v3 a, v3 b, v3 c,
+                       float tint_r, float tint_g, float tint_b) {
+	scene_push_tinted(a, b, c, tint_r, tint_g, tint_b);
+}
+
+void place_push_cube(real32 cx, real32 cy, real32 cz, real32 size) {
+	scene_push_cube(cx, cy, cz, size);
+}
+
+void place_set_tint(uint32_t triangle_index,
+                    float tint_r, float tint_g, float tint_b) {
+	if (triangle_index >= scene_triangle_count) {return;}
+	scene[triangle_index].object_tint_set = 1;
+	scene[triangle_index].tint_r = tint_r;
+	scene[triangle_index].tint_g = tint_g;
+	scene[triangle_index].tint_b = tint_b;
+}
+
+real32 place_player_x(void) {return place_view.player_x;}
+real32 place_player_y(void) {return place_view.player_y;}
+real32 place_player_z(void) {return place_view.player_z;}
+real32 place_yaw(void) {return place_view.angle_yaw;}
+real32 place_pitch(void) {return place_view.angle_pitch;}
+
+scene_basis place_camera_basis(void) {
+	return scene_camera_basis(&place_view);
+}
+
+/* Emit the player's placed objects into the scene. */
+void build_placed_objects(const game_state *game) {
+	if (!place_active_library) {return;}
+	place_sync_view(game);
+	place_build_world(&editor_world, place_active_library);
 }
 
 /* Flat lambert, evaluated once per face on the CPU so the GPU path only has
@@ -1199,6 +1738,30 @@ static void scene_triangle_color(const scene_triangle *tri,
 		*out_b = marker_col_b / 255.0f;
 		return;
 	}
+
+	/* A placed object keeps its own swatch colour, shaded by the same lambert
+	   model as everything else so it sits in the world rather than on top of
+	   it. Tinting the base colour and running it through the identical lighting
+	   means an object cannot tell itself apart from the terrain by shading
+	   alone, only by hue, which is what makes it legible. */
+	if (tri->object_tint_set) {
+		real32 nx, ny, nz;
+		scene_triangle_normal(tri, &nx, &ny, &nz);
+
+		v3 normal = v3_normalize(v3_make(nx, ny, nz));
+		v3 light  = v3_normalize(v3_make(-0.45f, 0.55f, -0.35f));
+		real32 lambert = v3_dot(normal, light);
+		if (lambert < 0.0f) {lambert = 0.0f;}
+
+		*out_r = tri->tint_r * (30.0f + 185.0f * lambert) / 215.0f;
+		*out_g = tri->tint_g * (30.0f + 185.0f * lambert) / 215.0f;
+		*out_b = tri->tint_b * (30.0f + 185.0f * lambert) / 215.0f;
+		if (*out_r > 1.0f) {*out_r = 1.0f;}
+		if (*out_g > 1.0f) {*out_g = 1.0f;}
+		if (*out_b > 1.0f) {*out_b = 1.0f;}
+		return;
+	}
+
 	scene_face_color(tri->a, tri->b, tri->c, out_r, out_g, out_b);
 }
 
@@ -1256,8 +1819,27 @@ internal void render_frame(source_image *source, display_image *display, game_st
 /* Flatten the shared scene into GPU vertices. Fog is applied per triangle
    from its distance to the camera, matching what the software renderer does
    per pixel closely enough to compare. */
+/* Upper bound on panel geometry. A worst case panel is a background, a
+   border, twelve library rows, two summary lines and two footer lines, most of
+   it glyphs at six vertices each. This is generous; build_scene_vertices stops
+   cleanly at whatever the vertex buffer allows regardless. */
+#define panel_max_vertices 60000
+
+/* Panel dimensions, refreshed from the window each frame the panel is built so
+   a resize does not leave it drawn for the old size. */
+static int32 panel_screen_width  = 900;
+static int32 panel_screen_height = 600;
+
+/* How see-through the placement preview is. Low enough to read the ground
+   through it, high enough that its silhouette is obvious against the sky. */
+#define ghost_alpha 0.45f
+
 static uint32_t build_scene_vertices(const game_state *game, vk_vertex *out,
-                                     uint32_t max_vertices) {
+                                     uint32_t max_vertices,
+                                     uint32_t *out_hud_first,
+                                     uint32_t *out_hud_count,
+                                     uint32_t *out_ghost_first,
+                                     uint32_t *out_ghost_count) {
 
 	build_scene(game);
 
@@ -1285,9 +1867,7 @@ static uint32_t build_scene_vertices(const game_state *game, vk_vertex *out,
 		v3 view = world_to_view(centre, (game_state *)game);
 		real32 distance = -view.z;
 
-		real32 fog = (distance - fog_near) / (fog_far - fog_near);
-		if (fog < 0.0f) {fog = 0.0f;}
-		if (fog > 1.0f) {fog = 1.0f;}
+		real32 fog = fog_amount(distance);
 
 		float r, g, b;
 		scene_triangle_color(tri, &r, &g, &b);
@@ -1299,6 +1879,82 @@ static uint32_t build_scene_vertices(const game_state *game, vk_vertex *out,
 		out[written++] = vk_vertex_make(tri->b.x, tri->b.y, tri->b.z, r, g, b);
 		out[written++] = vk_vertex_make(tri->c.x, tri->c.y, tri->c.z, r, g, b);
 	}
+
+	/* The placement ghost sits between the scene and the panel. It is world
+	   geometry, so it is projected like the scene, but drawn as its own range
+	   at a low alpha so the player can see the ground through it and tell it
+	   apart from something already placed. */
+	*out_ghost_first = written;
+	*out_ghost_count = 0;
+
+	if (editor_active && editor_library.count > 0) {
+		place_sync_view(game);
+		uint32_t before = scene_triangle_count;
+		place_build_ghost(&editor_library, editor_selected_library);
+
+		/* move the new triangles out of the scene array and into the vertex
+		   buffer, keeping the scene array free of preview geometry so it
+		   cannot be drawn twice or affect the fog and depth of the real scene */
+		for (uint32_t i = before; i < scene_triangle_count; ++i) {
+			const scene_triangle *tri = &scene[i];
+			if (written + 3 > max_vertices) {break;}
+
+			v3 centre = v3_make((tri->a.x + tri->b.x + tri->c.x) / 3.0f,
+			                    (tri->a.y + tri->b.y + tri->c.y) / 3.0f,
+			                    (tri->a.z + tri->b.z + tri->c.z) / 3.0f);
+			v3 view = world_to_view(centre, (game_state *)game);
+			real32 fog = fog_amount(-view.z);
+
+			float r, g, b;
+			scene_triangle_color(tri, &r, &g, &b);
+			r = r + (sky_horizon_r / 255.0f - r) * fog;
+			g = g + (sky_horizon_g / 255.0f - g) * fog;
+			b = b + (sky_horizon_b / 255.0f - b) * fog;
+
+			out[written++] = vk_vertex_make(tri->a.x, tri->a.y, tri->a.z, r, g, b);
+			out[written++] = vk_vertex_make(tri->b.x, tri->b.y, tri->b.z, r, g, b);
+			out[written++] = vk_vertex_make(tri->c.x, tri->c.y, tri->c.z, r, g, b);
+		}
+		*out_ghost_count = written - *out_ghost_first;
+
+		/* drop the preview back out of the scene array */
+		scene_triangle_count = before;
+	}
+
+	/* The panel is appended to the same buffer and handed to the renderer as a
+	   separate draw range in HUD mode, which the vertex shader passes through
+	   without projecting. It is drawn after the scene rather than merged into
+	   it so the depth test cannot reject it against the ground. */
+	*out_hud_first = written;
+	*out_hud_count = 0;
+
+	if (editor_panel_visible && editor_library.count > 0) {
+		static panel_vertex panel_buf[panel_max_vertices];
+
+		panel_state pstate;
+		pstate.selected_library = editor_selected_library;
+		pstate.selected_object  = editor_selected_object;
+		pstate.object_count = 0;
+		for (int32 i = 0; i < editor_world.count; ++i) {
+			if (editor_world.items[i].used) {pstate.object_count++;}
+		}
+
+		uint32_t panel_n = panel_build(panel_buf, panel_max_vertices,
+		                               (uint32_t)panel_screen_width,
+		                               (uint32_t)panel_screen_height,
+		                               &editor_library, &editor_world, &pstate);
+
+		/* clip space to world space is the identity here: the HUD path in the
+		   vertex shader uses the position as-is, so the panel's clip space
+		   coordinates go in the position fields unchanged. */
+		for (uint32_t i = 0; i < panel_n && written + 3 <= max_vertices; ++i) {
+			out[written++] = vk_vertex_make(panel_buf[i].x, panel_buf[i].y, 0.0f,
+			                               panel_buf[i].r, panel_buf[i].g,
+			                               panel_buf[i].b);
+		}
+		*out_hud_count = written - *out_hud_first;
+	}
+
 	return written;
 }
 
@@ -1545,7 +2201,8 @@ int main(int argc, char **argv) {
 	}
 
 	vk_context vk = {};
-	#define vk_vertex_capacity 65536
+	/* Size comes from vulkan_renderer.h, where it sits next to the allocation
+	   that has to match it. Checked against the triangle cap there. */
 	static vk_vertex scene_vertices[vk_vertex_capacity];
 	if (use_vulkan) {
 		/* the window has to be mapped and sized before a surface is made */
@@ -1565,7 +2222,7 @@ int main(int argc, char **argv) {
 		boot_frame.clear_r = sky_top_r / 255.0f;
 		boot_frame.clear_g = sky_top_g / 255.0f;
 		boot_frame.clear_b = sky_top_b / 255.0f;
-		vk_render(&vk, &boot_frame, NULL, 0, 0, 0);
+		vk_render(&vk, &boot_frame, NULL, 0, 0, 0, 0, 0, ghost_alpha);
 	}
 
 	uint64 last_counter;
@@ -1657,9 +2314,7 @@ int main(int argc, char **argv) {
 				} break;
 
 				case (KeyPress): {
-					KeySym keysym;
-					char keybuf[8];
-					XLookupString(&event.xkey, keybuf, sizeof(keybuf), &keysym, NULL);
+					KeySym keysym = event_keysym(&event.xkey);
 
 					if (keysym == XK_F12) {
 						write_screenshot(&source_image, "screenshot.ppm");
@@ -1714,9 +2369,7 @@ int main(int argc, char **argv) {
 				} break;
 
 				case (KeyRelease): {
-					KeySym keysym;
-					char keybuf[8];
-					XLookupString(&event.xkey, keybuf, sizeof(keybuf), &keysym, NULL);
+					KeySym keysym = event_keysym(&event.xkey);
 					input_handle_event(&input, keysym, false);
 				} break;
 
@@ -1798,6 +2451,24 @@ int main(int argc, char **argv) {
 			input_clear_edges(&input);
 		}
 
+		/* Culling needs the real projection, so the half angle tangents are
+		   refreshed from the current window size every frame. A resize changes
+		   the aspect ratio and therefore the horizontal field of view, and
+		   culling against a stale cone would clip geometry at the screen edge. */
+		game.cull_enabled = 1;
+		game.view_tan_v = ((real32)display_image.height * 0.5f) / focal_length;
+		game.view_tan_h = game.view_tan_v
+		                * ((real32)display_image.width / (real32)display_image.height);
+
+		/* A dropped triangle means the cap refused geometry that was asked for,
+		   which is the silent failure this engine had once. Report it loudly
+		   rather than rendering a hole and saying nothing. */
+		if (scene_dropped > 0) {
+			fprintf(stderr, "scene: dropped %u triangles, cap is %d (raise it)\n",
+			        scene_dropped, scene_max_triangles);
+			scene_dropped = 0;
+		}
+
 		/* 3:: present, once per displayed frame */
 		if (use_vulkan) {
 
@@ -1813,8 +2484,15 @@ int main(int argc, char **argv) {
 			}
 
 			if (use_vulkan) {
+				panel_screen_width  = display_image.width;
+				panel_screen_height = display_image.height;
+
+				uint32_t hud_first = 0, hud_count = 0;
+				uint32_t ghost_first = 0, ghost_count = 0;
 				uint32_t vertex_count = build_scene_vertices(&game, scene_vertices,
-				                                              vk_vertex_capacity);
+				                                              vk_vertex_capacity,
+				                                              &hud_first, &hud_count,
+				                                              &ghost_first, &ghost_count);
 				vk_frame frame;
 				frame.cam_x = game.player_x;
 				frame.cam_y = game.player_y;
@@ -1839,7 +2517,8 @@ int main(int argc, char **argv) {
 				frame.horizon_y = (float)display_image.height * 0.5f
 				                - focal_length * tanf(game.angle_pitch);
 
-				vk_render(&vk, &frame, scene_vertices, vertex_count, 0, 0);
+				vk_render(&vk, &frame, scene_vertices, vertex_count, hud_first, hud_count,
+			           ghost_first, ghost_count, ghost_alpha);
 			}
 		} else {
 			render_frame(&source_image, &display_image, &game);

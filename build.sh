@@ -24,7 +24,17 @@ if [ $XDG_SESSION_TYPE != "x11" ]; then
 	#    pacman -Q xorg-xwayland >/dev/null 2>&1 && echo "✅ XWayland (Arch)"
 	fi
 
-g++ -Wall -O3 -g src/main.cpp -lX11 -lvulkan -lm -lasound -o build/engine
+# The engine is main.cpp plus the modules it now shares with the headless
+# tests: the object library, placed object geometry and the texture loader.
+# Each is compiled separately so a header mistake in one cannot be masked by
+# the translation unit that happens to include it.
+g++ -Wall -O3 -g -Isrc \
+	src/main.cpp \
+	src/objects.c \
+	src/panel.c \
+	src/place_build.c \
+	src/texture.c \
+	-lX11 -lvulkan -lm -lasound -o build/engine
 
 if [ $? == 0 ]; then
 	./build/engine

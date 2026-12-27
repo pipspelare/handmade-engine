@@ -61,6 +61,14 @@
 #define vk_near_plane 0.05f
 #define vk_far_plane  1000.0f
 
+/* Vertex buffer size, in vertices.
+   Defined here rather than in main.cpp because this header is included before
+   the scene budget, and the two must agree: a buffer smaller than the scene
+   can hold truncates the tail of the frame silently. main.cpp's
+   scene_max_triangles is the budget this size has to satisfy, and a compile
+   time check there fails the build if the two ever drift apart. */
+#define vk_vertex_capacity 270003
+
 /* a world space position plus a flat colour, 24 bytes, matches the vertex
    input declared in scene.vert */
 typedef struct {
@@ -628,6 +636,19 @@ static bool vk_create_pipeline(vk_context *vk) {
 	blend.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
 	                       VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
 
+	/* Alpha blending, so the placement ghost can be see-through.
+	   The scene, sky and HUD all output alpha 1.0, so for them the blend is a
+	   no-op and the existing renderer-versus-software comparison is unchanged.
+	   SRC_ALPHA / ONE_MINUS_SRC_ALPHA is the standard "over" operator; with
+	   alpha 1 it reduces to src, which is exactly the previous behaviour. */
+	blend.blendEnable = VK_TRUE;
+	blend.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+	blend.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+	blend.colorBlendOp = VK_BLEND_OP_ADD;
+	blend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+	blend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+	blend.alphaBlendOp = VK_BLEND_OP_ADD;
+
 	VkPipelineColorBlendStateCreateInfo color_blend;
 	memset(&color_blend, 0, sizeof color_blend);
 	color_blend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
@@ -856,7 +877,10 @@ static bool vk_init(vk_context *vk, Display *xdisplay, Window window,
 	if (!vk_create_depth_target(vk)) {return false;}
 	if (!vk_create_framebuffers(vk)) {return false;}
 	if (!vk_create_pipeline(vk)) {return false;}
-	if (!vk_create_vertex_buffer(vk, sizeof(vk_vertex) * 65536)) {return false;}
+	/* Sized from the capacity constant above, which main.cpp checks against the
+	   scene triangle budget at compile time. */
+	if (!vk_create_vertex_buffer(vk, sizeof(vk_vertex) * vk_vertex_capacity))
+		{return false;}
 
 	VkCommandPoolCreateInfo pool_ci;
 	memset(&pool_ci, 0, sizeof pool_ci);
@@ -925,9 +949,14 @@ static bool vk_rebuild(vk_context *vk, uint32_t width, uint32_t height) {
 
 /* ---------------------------------------------------------------- render */
 
+/* ghost_first_vertex / ghost_vertex_count describe the placement preview, a
+   range of world geometry drawn between the scene and the HUD at a low alpha.
+   Pass 0 for none. */
 static void vk_render(vk_context *vk, const vk_frame *frame,
                       const vk_vertex *vertices, uint32_t vertex_count,
-                      uint32_t hud_first_vertex, uint32_t hud_vertex_count) {
+                      uint32_t hud_first_vertex, uint32_t hud_vertex_count,
+                      uint32_t ghost_first_vertex, uint32_t ghost_vertex_count,
+                      float ghost_alpha) {
 
 	if (!vk->initialised) {return;}
 
@@ -1030,8 +1059,38 @@ static void vk_render(vk_context *vk, const vk_frame *frame,
 		vkCmdPushConstants(cmd, vk->pipeline_layout,
 		                   VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
 		                   0, sizeof push, push);
-		if (to_copy > 3) {
-			vkCmdDraw(cmd, to_copy - 3, 1, 3, 0);
+
+		/* The scene is vertices 3 .. hud_first, NOT 3 .. to_copy. When a HUD
+		   is appended to the same buffer, drawing to_copy-3 would run the
+		   scene draw straight through the HUD range and project the panel as
+		   world geometry, then draw part of the scene again on top of it.
+		   Stopping at hud_first keeps the two ranges disjoint, which is what
+		   the caller promised by handing us both. */
+		/* The scene ends where the ghost begins if there is a ghost, and
+		   where the HUD begins if there is not. Using the HUD boundary
+		   unconditionally made the scene draw swallow the ghost range, so the
+		   preview was drawn twice: once opaque as part of the scene and again
+		   translucent on top of itself. */
+		uint32_t scene_end = to_copy;
+		if (ghost_vertex_count > 0 && ghost_first_vertex > 0) {
+			scene_end = ghost_first_vertex;
+		} else if (hud_first_vertex > 0) {
+			scene_end = hud_first_vertex;
+		}
+		if (scene_end > 3) {
+			vkCmdDraw(cmd, scene_end - 3, 1, 3, 0);
+		}
+
+		/* The placement ghost. Drawn after the scene so it blends over the
+		   terrain it is previewing on, and before the HUD so the panel stays
+		   opaque and readable on top of it. */
+		if (ghost_vertex_count > 0) {
+			push[17] = 3.0f;   /* mode: ghost */
+			push[18] = ghost_alpha;
+			vkCmdPushConstants(cmd, vk->pipeline_layout,
+			                   VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+			                   0, sizeof push, push);
+			vkCmdDraw(cmd, ghost_vertex_count, 1, ghost_first_vertex, 0);
 		}
 
 		/* the HUD, already in clip space, drawn last so it is on top */

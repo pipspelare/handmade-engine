@@ -13,7 +13,8 @@ layout(location = 1) in vec3 in_color;
 
 layout(push_constant) uniform push_block {
     mat4 view_proj;     /* offset  0, 64 bytes */
-    vec4 sky;           /* offset 64: x = horizon row in pixels, y = mode */
+    vec4 sky;           /* offset 64: x = horizon row in pixels, y = mode,
+                                  z = ghost alpha */
     vec4 sky_top;       /* offset 80 */
     vec4 sky_horizon;   /* offset 96 */
 } pc;
@@ -32,11 +33,13 @@ void main() {
     frag_color = in_color;
     frag_is_sky = 0.0;
 
-    if (pc.sky.y > 1.5) {
+    if (pc.sky.y > 1.5 && pc.sky.y < 2.5) {
         /* the HUD is already in clip space and must not be projected again */
         gl_Position = vec4(in_position.xyz, 1.0);
         return;
     }
 
+    /* modes 1 (scene) and 3 (ghost) are both real world geometry and are
+       projected the same way; the fragment stage decides the alpha */
     gl_Position = pc.view_proj * vec4(in_position, 1.0);
 }

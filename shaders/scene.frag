@@ -6,14 +6,21 @@
 
    The sky is the one exception: it is a gradient anchored to the projected
    horizon, which mirrors what the software renderer computes on the CPU so
-   the two images line up. */
+   the two images line up.
+
+   Mode 3 is the placement ghost. It is lit exactly like the scene so the shape
+   reads correctly, but comes out at a low alpha so the player can see the
+   ground through it. Alpha comes from a push constant rather than a vertex
+   attribute: only this one range needs it, and adding a fourth float to every
+   vertex in the engine to serve a preview object would cost bandwidth on the
+   whole scene. */
 
 layout(location = 0) in vec3  frag_color;
 layout(location = 1) in float frag_is_sky;
 
 layout(push_constant) uniform push_block {
     mat4 view_proj;
-    vec4 sky;           /* x = horizon row in pixels, y = mode */
+    vec4 sky;           /* x = horizon row in pixels, y = mode, z = ghost alpha */
     vec4 sky_top;
     vec4 sky_horizon;
 } pc;
@@ -34,5 +41,10 @@ void main() {
         return;
     }
 
-    out_color = vec4(frag_color, 1.0);
+    float alpha = 1.0;
+    if (pc.sky.y > 2.5) {
+        alpha = pc.sky.z;
+    }
+
+    out_color = vec4(frag_color, alpha);
 }
